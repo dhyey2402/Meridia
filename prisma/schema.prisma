@@ -1,0 +1,722 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Currency {
+  INR
+  USD
+  EUR
+}
+
+enum ResourceType {
+  CNC_MACHINE
+  CASTING_LINE
+  HEAT_TREATMENT
+  FINISHING_LINE
+  INSPECTION
+  OTHER
+}
+
+enum CommitmentStatus {
+  CONFIRMED
+  COMPLETED
+  CANCELLED
+}
+
+enum CostSource {
+  ACTUAL_BATCH
+  SUPPLIER_QUOTE
+  COSTING_SHEET
+  IMPORTED
+  ESTIMATED
+}
+
+enum CostCategory {
+  RAW_MATERIAL
+  DIRECT_LABOUR
+  MACHINE_OPERATION
+  ELECTRICITY
+  CONSUMABLES
+  SUBCONTRACTING
+  QUALITY_ASSURANCE
+  PACKAGING
+  OVERHEAD
+  SCRAP_ALLOWANCE
+  OTHER
+}
+
+enum CostBasis {
+  PER_UNIT
+  PER_BATCH
+  FIXED_ORDER
+}
+
+enum RfqStatus {
+  DRAFT
+  READY_FOR_EVALUATION
+  EVALUATED
+  ARCHIVED
+}
+
+enum DecisionType {
+  ACCEPT
+  REPRICE
+  CHANGE_DATE
+  CHANGE_TERMS
+  NEED_INPUT
+}
+
+enum CostSelectionMethod {
+  LATEST
+  SELECTED_RECORD
+  RECENT_AVG
+  WEIGHTED_AVG
+  MANUAL
+}
+
+enum FreightResponsibility {
+  BUYER_PAID
+  EXPORTER_PAID
+  SPLIT
+}
+
+enum FreightExpenseType {
+  INLAND_TRANSPORT
+  MAIN_FREIGHT
+  INSURANCE
+  HANDLING
+  OTHER
+}
+
+enum ResponsibleParty {
+  EXPORTER
+  BUYER
+}
+
+enum PaymentStructureType {
+  FULL_ADVANCE
+  PARTIAL_ADVANCE
+  BEFORE_DISPATCH
+  ON_DOCUMENT
+  CREDIT_PERIOD
+  MILESTONES
+}
+
+enum PaymentTriggerEvent {
+  ORDER_CONFIRMATION
+  MATERIAL_ARRIVAL
+  CARGO_READY
+  SHIPMENT_DATE
+  BILL_OF_LADING
+  FIXED_DATE
+}
+
+enum SupplierPaymentTerm {
+  ADVANCE_ON_ORDER
+  ON_ARRIVAL
+  NET_30
+  SPLIT_50_50
+}
+
+enum AssessmentStatus {
+  PASS
+  FAIL
+  MISSING
+}
+
+enum ReasonSeverity {
+  BLOCKING
+  WARNING
+  INFO
+  PASS
+}
+
+enum CashFlowDirection {
+  INFLOW
+  OUTFLOW
+}
+
+enum ScenarioType {
+  PRICE_ADJUSTMENT
+  DATE_ADJUSTMENT
+  TERMS_ADJUSTMENT
+  COMBINED_ADJUSTMENT
+  CUSTOM
+}
+
+enum ImportEntityType {
+  PRODUCTS
+  HISTORICAL_COSTS
+  PRODUCTION_RESOURCES
+  PRODUCTION_COMMITMENTS
+}
+
+model Company {
+  id             String   @id @default(cuid())
+  name           String
+  registeredName String
+  industry       String   @default("Precision Engineering & Manufacturing")
+  address        String   @default("")
+  city           String   @default("Rajkot")
+  state          String   @default("Gujarat")
+  country        String   @default("India")
+  gstin          String?
+  iec            String?
+  contactPerson  String
+  email          String
+  phone          String   @default("")
+  baseCurrency   Currency @default(INR)
+  logoUrl        String?
+  timeZone       String   @default("Asia/Kolkata")
+  isDemo         Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  users                 User[]
+  sessions              Session[]
+  settings              CompanySettings?
+  exchangeRates         ExchangeRate[]
+  productionResources   ProductionResource[]
+  productionCommitments ProductionCommitment[]
+  products              Product[]
+  costHistories         ProductCostHistory[]
+  rfqs                  RFQ[]
+  evaluations           Evaluation[]
+  scenarios             Scenario[]
+  importBatches         ImportBatch[]
+  auditLogs             AuditLog[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  companyId    String
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         String   @default("ADMIN")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  company     Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  sessions    Session[]
+  evaluations Evaluation[]
+  scenarios   Scenario[]
+  imports     ImportBatch[]
+  auditLogs   AuditLog[]
+
+  @@index([companyId])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  companyId String
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([companyId])
+  @@index([expiresAt])
+}
+
+model CompanySettings {
+  id                           String                @id @default(cuid())
+  companyId                    String                @unique
+  defaultTargetMargin          Decimal               @default(0.2000) @db.Decimal(6, 4)
+  minAcceptableMargin          Decimal               @default(0.1200) @db.Decimal(6, 4)
+  availableWorkingCapital      Decimal               @default(1500000.00) @db.Decimal(16, 2)
+  committedWorkingCapital      Decimal               @default(0.00) @db.Decimal(16, 2)
+  defaultEfficiencyPct         Decimal               @default(85.00) @db.Decimal(5, 2)
+  dailyWorkingHours            Decimal               @default(8.00) @db.Decimal(4, 2)
+  workingDays                  Json                  @default("[\"MON\",\"TUE\",\"WED\",\"THU\",\"FRI\",\"SAT\"]")
+  holidays                     Json                  @default("[]")
+  defaultProductionBufferDays  Int                   @default(2)
+  defaultMaterialLeadDays      Int                   @default(7)
+  defaultQaDurationDays        Int                   @default(2)
+  defaultPackagingDurationDays Int                   @default(1)
+  costStalenessDays            Int                   @default(90)
+  fxStalenessDays              Int                   @default(30)
+  defaultPaymentTerms          Json                  @default("{\"structureType\":\"PARTIAL_ADVANCE\",\"advancePct\":30,\"creditDays\":30,\"triggerEvent\":\"SHIPMENT_DATE\"}")
+  defaultFreightResponsibility FreightResponsibility @default(BUYER_PAID)
+  decisionPriority             Json                  @default("[\"NEED_INPUT\",\"CHANGE_DATE\",\"CHANGE_TERMS\",\"REPRICE\",\"ACCEPT\"]")
+  planningHorizonDays          Int                   @default(180)
+  updatedAt                    DateTime              @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+}
+
+model ExchangeRate {
+  id             String   @id @default(cuid())
+  companyId      String
+  sourceCurrency Currency
+  targetCurrency Currency
+  rate           Decimal  @db.Decimal(16, 6)
+  effectiveDate  DateTime
+  sourceNote     String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, sourceCurrency, targetCurrency, effectiveDate])
+}
+
+model ProductionResource {
+  id                        String       @id @default(cuid())
+  companyId                 String
+  code                      String
+  name                      String
+  resourceType              ResourceType @default(CNC_MACHINE)
+  machineCount              Int          @default(1)
+  workingHoursPerDay        Decimal      @default(8.00) @db.Decimal(4, 2)
+  shifts                    Int          @default(1)
+  workingDays               Json         @default("[\"MON\",\"TUE\",\"WED\",\"THU\",\"FRI\",\"SAT\"]")
+  efficiencyPct             Decimal      @default(85.00) @db.Decimal(5, 2)
+  plannedDowntimeHoursPerDay Decimal     @default(0.00) @db.Decimal(4, 2)
+  maintenanceDates          Json         @default("[]")
+  isActive                  Boolean      @default(true)
+  notes                     String?
+  createdAt                 DateTime     @default(now())
+  updatedAt                 DateTime     @updatedAt
+
+  company         Company                @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  commitments     ProductionCommitment[]
+  defaultProducts Product[]
+  operations      ProductOperation[]
+
+  @@unique([companyId, code])
+  @@index([companyId, isActive])
+}
+
+model ProductionCommitment {
+  id                    String           @id @default(cuid())
+  companyId             String
+  resourceId            String
+  title                 String
+  referenceCode         String?
+  startDate             DateTime
+  endDate               DateTime
+  committedHoursTotal   Decimal          @db.Decimal(10, 2)
+  committedHoursPerDay  Decimal          @db.Decimal(6, 2)
+  status                CommitmentStatus @default(CONFIRMED)
+  notes                 String?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+
+  company  Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  resource ProductionResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, resourceId, startDate, endDate])
+}
+
+model Product {
+  id                   String   @id @default(cuid())
+  companyId            String
+  sku                  String
+  name                 String
+  category             String   @default("Precision Components")
+  description          String?
+  materialType         String   @default("Stainless Steel SS316")
+  unit                 String   @default("PCS")
+  typicalBatchSize     Int      @default(500)
+  standardScrapPct     Decimal  @default(2.00) @db.Decimal(5, 2)
+  defaultResourceId    String?
+  cycleTimeMinutes     Decimal  @default(12.00) @db.Decimal(8, 2)
+  setupTimeMinutes     Decimal  @default(60.00) @db.Decimal(8, 2)
+  defaultQaDays        Int      @default(2)
+  defaultPackagingDays Int      @default(1)
+  isArchived           Boolean  @default(false)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  company         Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  defaultResource ProductionResource?  @relation(fields: [defaultResourceId], references: [id], onDelete: SetNull)
+  operations      ProductOperation[]
+  costHistories   ProductCostHistory[]
+  costComponents  CostComponent[]
+  rfqLineItems    RFQLineItem[]
+
+  @@unique([companyId, sku])
+  @@index([companyId, isArchived])
+}
+
+model ProductOperation {
+  id               String  @id @default(cuid())
+  productId        String
+  sequence         Int
+  operationName    String
+  resourceId       String
+  cycleTimeMinutes Decimal @db.Decimal(8, 2)
+  setupTimeMinutes Decimal @db.Decimal(8, 2)
+  notes            String?
+
+  product  Product            @relation(fields: [productId], references: [id], onDelete: Cascade)
+  resource ProductionResource @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+
+  @@unique([productId, sequence])
+  @@index([resourceId])
+}
+
+model ProductCostHistory {
+  id             String     @id @default(cuid())
+  companyId      String
+  productId      String
+  effectiveDate  DateTime
+  batchQuantity  Int        @default(100)
+  currency       Currency   @default(INR)
+  unitCost       Decimal    @db.Decimal(14, 4)
+  totalBatchCost Decimal?   @db.Decimal(14, 2)
+  costSource     CostSource @default(ACTUAL_BATCH)
+  notes          String?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  company    Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  product    Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  components CostComponent[]
+
+  @@index([companyId, productId, effectiveDate])
+}
+
+model CostComponent {
+  id            String       @id @default(cuid())
+  productId     String?
+  costHistoryId String?
+  category      CostCategory
+  costBasis     CostBasis    @default(PER_UNIT)
+  amount        Decimal      @db.Decimal(14, 4)
+  currency      Currency     @default(INR)
+  isCashOutflow Boolean      @default(true)
+  notes         String?
+
+  product     Product?            @relation(fields: [productId], references: [id], onDelete: Cascade)
+  costHistory ProductCostHistory? @relation(fields: [costHistoryId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@index([costHistoryId])
+}
+
+model RFQ {
+  id                              String        @id @default(cuid())
+  companyId                       String
+  rfqNumber                       String
+  buyerName                       String
+  buyerCountry                    String
+  buyerReference                  String?
+  rfqDate                         DateTime
+  destinationPort                 String?
+  orderCurrency                   Currency      @default(USD)
+  requestedCargoReadyDate         DateTime
+  expectedOrderConfirmDate        DateTime?
+  incoterm                        String?
+  namedPlace                      String?
+  targetMarginOverride            Decimal?      @db.Decimal(6, 4)
+  productionBufferDaysOverride    Int?
+  qaDurationDaysOverride          Int?
+  packagingDurationDaysOverride   Int?
+  availableWorkingCapitalOverride Decimal?      @db.Decimal(16, 2)
+  committedWorkingCapitalOverride Decimal?      @db.Decimal(16, 2)
+  notes                           String?
+  status                          RfqStatus     @default(DRAFT)
+  latestDecision                  DecisionType?
+  currentVersion                  Int           @default(1)
+  editRevision                    Int           @default(1)
+  createdAt                       DateTime      @default(now())
+  updatedAt                       DateTime      @updatedAt
+
+  company              Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  lineItems            RFQLineItem[]
+  materialRequirements MaterialRequirement[]
+  freightDetails       FreightDetails?
+  paymentTerms         PaymentTerms?
+  evaluations          Evaluation[]
+  scenarios            Scenario[]
+
+  @@unique([companyId, rfqNumber])
+  @@index([companyId, status])
+  @@index([companyId, latestDecision])
+  @@index([companyId, rfqDate])
+}
+
+model RFQLineItem {
+  id                    String              @id @default(cuid())
+  rfqId                 String
+  lineNumber            Int
+  productId             String
+  quantity              Decimal             @db.Decimal(14, 3)
+  unit                  String              @default("PCS")
+  buyerOfferedPrice     Decimal?            @db.Decimal(14, 4)
+  costSelectionMethod   CostSelectionMethod @default(LATEST)
+  selectedCostHistoryId String?
+  manualUnitCostOverride Decimal?           @db.Decimal(14, 4)
+  manualCostReason      String?
+  scrapPctOverride      Decimal?            @db.Decimal(5, 2)
+  fixedOrderExpense     Decimal             @default(0.00) @db.Decimal(14, 2)
+  notes                 String?
+
+  rfq                  RFQ                   @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  product              Product               @relation(fields: [productId], references: [id], onDelete: Restrict)
+  materialRequirements MaterialRequirement[]
+
+  @@unique([rfqId, lineNumber])
+  @@index([productId])
+}
+
+model MaterialRequirement {
+  id                  String              @id @default(cuid())
+  rfqId               String
+  rfqLineItemId       String?
+  materialName        String
+  requiredQuantity    Decimal             @db.Decimal(14, 3)
+  availableQuantity   Decimal             @default(0.000) @db.Decimal(14, 3)
+  unit                String              @default("KG")
+  procurementLeadDays Int                 @default(0)
+  expectedArrivalDate DateTime?
+  totalCost           Decimal?            @db.Decimal(14, 2)
+  currency            Currency            @default(INR)
+  supplierPaymentTerm SupplierPaymentTerm @default(ADVANCE_ON_ORDER)
+  supplierPaymentDate DateTime?
+  notes               String?
+
+  rfq         RFQ          @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  rfqLineItem RFQLineItem? @relation(fields: [rfqLineItemId], references: [id], onDelete: SetNull)
+
+  @@index([rfqId])
+}
+
+model FreightDetails {
+  id                      String                @id @default(cuid())
+  rfqId                   String                @unique
+  responsibility          FreightResponsibility @default(BUYER_PAID)
+  incotermReference       String?
+  namedLocation           String?
+  insuranceResponsibility ResponsibleParty      @default(BUYER)
+  notes                   String?
+  updatedAt               DateTime              @updatedAt
+
+  rfq      RFQ              @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  expenses FreightExpense[]
+}
+
+model FreightExpense {
+  id               String             @id @default(cuid())
+  freightDetailsId String
+  expenseType      FreightExpenseType
+  costBasis        CostBasis          @default(FIXED_ORDER)
+  amount           Decimal            @db.Decimal(14, 2)
+  currency         Currency           @default(INR)
+  responsibleParty ResponsibleParty   @default(EXPORTER)
+  paymentDate      DateTime?
+  notes            String?
+
+  freightDetails FreightDetails @relation(fields: [freightDetailsId], references: [id], onDelete: Cascade)
+
+  @@index([freightDetailsId])
+}
+
+model PaymentTerms {
+  id            String               @id @default(cuid())
+  rfqId         String               @unique
+  structureType PaymentStructureType @default(PARTIAL_ADVANCE)
+  creditDays    Int                  @default(0)
+  triggerEvent  PaymentTriggerEvent  @default(SHIPMENT_DATE)
+  notes         String?
+  updatedAt     DateTime             @updatedAt
+
+  rfq        RFQ                @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  milestones PaymentMilestone[]
+}
+
+model PaymentMilestone {
+  id               String              @id @default(cuid())
+  paymentTermsId   String
+  sequence         Int
+  description      String
+  percentage       Decimal?            @db.Decimal(6, 3)
+  fixedAmount      Decimal?            @db.Decimal(14, 2)
+  expectedDate     DateTime?
+  daysAfterTrigger Int?
+  triggerEvent     PaymentTriggerEvent @default(ORDER_CONFIRMATION)
+  currency         Currency            @default(USD)
+
+  paymentTerms PaymentTerms @relation(fields: [paymentTermsId], references: [id], onDelete: Cascade)
+
+  @@index([paymentTermsId])
+}
+
+model Evaluation {
+  id                        String           @id @default(cuid())
+  companyId                 String
+  rfqId                     String
+  versionNumber             Int
+  isLatest                  Boolean          @default(true)
+  primaryDecision           DecisionType
+  dataCompletenessStatus    AssessmentStatus
+  commercialStatus          AssessmentStatus
+  productionStatus          AssessmentStatus
+  materialStatus            AssessmentStatus
+  deadlineStatus            AssessmentStatus
+  workingCapitalStatus      AssessmentStatus
+  paymentTermsStatus        AssessmentStatus
+  mainBottleneck            String
+  bottleneckCategory        String
+  offeredOrderValueBase     Decimal?         @db.Decimal(16, 2)
+  totalExporterCostBase     Decimal?         @db.Decimal(16, 2)
+  minimumSafeOrderValueBase Decimal?         @db.Decimal(16, 2)
+  actualMarginPct           Decimal?         @db.Decimal(8, 4)
+  targetMarginPct           Decimal          @db.Decimal(8, 4)
+  feasibleCargoReadyDate    DateTime?
+  requestedCargoReadyDate   DateTime
+  delayDays                 Int?
+  peakCashRequirementBase   Decimal?         @db.Decimal(16, 2)
+  peakCashDate              DateTime?
+  fundingGapBase            Decimal?         @db.Decimal(16, 2)
+  availableUncommittedWcBase Decimal         @db.Decimal(16, 2)
+  executiveRecommendation   String
+  aiExplanationJson         Json?
+  createdByUserId           String
+  createdAt                 DateTime         @default(now())
+
+  company        Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  rfq            RFQ                 @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  createdBy      User                @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
+  snapshot       EvaluationSnapshot?
+  reasons        DecisionReason[]
+  cashFlowEvents CashFlowEvent[]
+  scenarios      Scenario[]
+
+  @@unique([rfqId, versionNumber])
+  @@index([companyId, isLatest, primaryDecision])
+  @@index([companyId, createdAt])
+}
+
+model EvaluationSnapshot {
+  id                        String   @id @default(cuid())
+  evaluationId              String   @unique
+  inputSnapshotJson         Json
+  rulesSnapshotJson         Json
+  exchangeRatesSnapshotJson Json
+  costRecordsSnapshotJson   Json
+  calculationsSnapshotJson  Json
+  timelineSnapshotJson      Json
+  cashFlowSnapshotJson      Json
+  createdAt                 DateTime @default(now())
+
+  evaluation Evaluation @relation(fields: [evaluationId], references: [id], onDelete: Cascade)
+}
+
+model DecisionReason {
+  id               String         @id @default(cuid())
+  evaluationId     String
+  domain           String
+  severity         ReasonSeverity
+  reasonCode       String
+  title            String
+  explanation      String
+  actualValue      String?
+  thresholdValue   String?
+  correctiveAction String?
+
+  evaluation Evaluation @relation(fields: [evaluationId], references: [id], onDelete: Cascade)
+
+  @@index([evaluationId])
+}
+
+model CashFlowEvent {
+  id                  String            @id @default(cuid())
+  evaluationId        String
+  eventDate           DateTime
+  direction           CashFlowDirection
+  category            String
+  description         String
+  amountOrderCurrency Decimal           @db.Decimal(14, 2)
+  currency            Currency
+  amountBaseCurrency  Decimal           @db.Decimal(14, 2)
+  runningBalanceBase  Decimal           @db.Decimal(16, 2)
+  isConfirmed         Boolean           @default(false)
+
+  evaluation Evaluation @relation(fields: [evaluationId], references: [id], onDelete: Cascade)
+
+  @@index([evaluationId, eventDate])
+}
+
+model Scenario {
+  id                      String       @id @default(cuid())
+  companyId               String
+  rfqId                   String
+  evaluationId            String
+  name                    String
+  scenarioType            ScenarioType
+  isRecommended           Boolean      @default(false)
+  isFeasible              Boolean      @default(false)
+  parametersJson          Json
+  primaryDecision         DecisionType
+  totalOrderValueBase     Decimal?     @db.Decimal(16, 2)
+  totalProfitBase         Decimal?     @db.Decimal(16, 2)
+  actualMarginPct         Decimal?     @db.Decimal(8, 4)
+  feasibleCargoReadyDate  DateTime?
+  advancePct              Decimal?     @db.Decimal(6, 2)
+  peakCashRequirementBase Decimal?     @db.Decimal(16, 2)
+  fundingGapBase          Decimal?     @db.Decimal(16, 2)
+  mainBottleneck          String
+  fullResultJson          Json
+  createdByUserId         String
+  createdAt               DateTime     @default(now())
+
+  company    Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  rfq        RFQ        @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  evaluation Evaluation @relation(fields: [evaluationId], references: [id], onDelete: Cascade)
+  createdBy  User       @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
+
+  @@index([companyId, rfqId])
+  @@index([evaluationId])
+}
+
+model ImportBatch {
+  id                String           @id @default(cuid())
+  companyId         String
+  userId            String
+  entityType        ImportEntityType
+  fileName          String
+  fileSizeBytes     Int
+  status            String
+  totalRows         Int
+  importedRows      Int
+  skippedRows       Int
+  errorCount        Int
+  errorsJson        Json?
+  columnMappingJson Json
+  createdAt         DateTime         @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([companyId, createdAt])
+}
+
+model AuditLog {
+  id           String   @id @default(cuid())
+  companyId    String
+  userId       String?
+  entityType   String
+  entityId     String
+  action       String
+  summary      String
+  metadataJson Json?
+  createdAt    DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, createdAt])
+  @@index([entityType, entityId])
+}
