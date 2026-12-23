@@ -21,6 +21,7 @@ async function main() {
   // 1. Page SSR / HTTP 200 checks across all primary routes
   for (const path of [
     "/overview",
+    "/sample",
     "/rfqs",
     "/evaluate/new",
     "/products",
@@ -34,7 +35,7 @@ async function main() {
     const r = await fetch(`${BASE}${path}`, { headers: { Cookie: demoCookie } });
     assert.equal(r.status, 200, `Expected 200 for ${path}, got ${r.status}`);
   }
-  console.log("PASS HTTP-0: All 10 primary application pages return HTTP 200");
+  console.log("PASS HTTP-0: All 11 primary application pages (incl. /sample) return HTTP 200");
 
   // 2. Check /api/dashboard real calendar utilization
   const dashRes = await fetch(`${BASE}/api/dashboard`, { headers: { Cookie: demoCookie } });
@@ -308,6 +309,67 @@ async function main() {
   });
   assert.equal(hijackRfq.status, 404);
   console.log("PASS HTTP-5: Fresh company FX isolation & cross-company ownership verified");
+
+  // 7. New company sample mode isolation + ₹480 -> ₹500 + onboarding dismissal persistence
+  const sample480Res = await fetch(`${BASE}/api/sample/evaluate?offer=480`, {
+    headers: { Cookie: freshCookie },
+  });
+  assert.equal(sample480Res.status, 200);
+  const sample480 = await sample480Res.json();
+  assert.equal(sample480.result.primaryDecision, "REPRICE");
+  assert.equal(sample480.result.pricing.offeredOrderValueOrder, "48000.00");
+  assert.equal(sample480.result.pricing.minimumSafeOrderValueOrder, "50000.00");
+  assert.equal(sample480.result.cashFlow.advanceAmountBase, "12000.00");
+  assert.equal(sample480.result.cashFlow.peakCashRequirementBase, "28000.00");
+
+  const sample500Res = await fetch(`${BASE}/api/sample/evaluate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: freshCookie },
+    body: JSON.stringify({ offeredPricePerUnit: 500 }),
+  });
+  assert.equal(sample500Res.status, 200);
+  const sample500 = await sample500Res.json();
+  assert.equal(sample500.result.primaryDecision, "ACCEPT");
+  assert.equal(sample500.result.pricing.offeredOrderValueOrder, "50000.00");
+  assert.equal(sample500.result.pricing.estimatedProfitBase, "10000.00");
+  assert.equal(sample500.result.cashFlow.advanceAmountBase, "12500.00");
+  assert.equal(sample500.result.cashFlow.peakCashRequirementBase, "27500.00");
+
+  // Confirm sample left ZERO records in fresh company's dashboard, RFQs, reports, or search
+  const freshDash = await (
+    await fetch(`${BASE}/api/dashboard`, { headers: { Cookie: freshCookie } })
+  ).json();
+  assert.equal(freshDash.metrics.unfilteredTotalRfqs, 0);
+  assert.equal(freshDash.setupStatus.productsCount, 0);
+  const freshReports = await (
+    await fetch(`${BASE}/api/reports`, { headers: { Cookie: freshCookie } })
+  ).json();
+  assert.equal(freshReports.evaluations.length, 0);
+
+  // Onboarding guide dismissal persists per user
+  const dismRes = await fetch(`${BASE}/api/auth/me`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: freshCookie },
+    body: JSON.stringify({ onboardingDismissed: true }),
+  });
+  assert.equal(dismRes.status, 200);
+  const meAfter = await (
+    await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: freshCookie } })
+  ).json();
+  assert.equal(meAfter.user.onboardingDismissed, true);
+  await fetch(`${BASE}/api/auth/me`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Cookie: freshCookie },
+    body: JSON.stringify({ onboardingDismissed: false }),
+  });
+
+  // Scenario deep link & attentionQueue present
+  assert.ok(Array.isArray(dash.attentionQueue) && dash.attentionQueue.length > 0);
+  const scenDeep = await fetch(`${BASE}/scenarios?evaluationId=${eval0007Id}`, {
+    headers: { Cookie: demoCookie },
+  });
+  assert.equal(scenDeep.status, 200);
+  console.log("PASS HTTP-6: Isolated sample (₹480->₹500), onboarding persistence, attention queue & scenario deep link verified");
 }
 
 main().catch((err) => {

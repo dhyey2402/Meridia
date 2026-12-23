@@ -1,19 +1,23 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import {
-  AlertCircle,
   ArrowLeft,
   ArrowRight,
-  CheckCircle2,
   Play,
   Plus,
+  RefreshCw,
   Save,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  RfqSummaryRail,
+  type WizardIssue,
+} from "@/components/forms/rfq-summary-rail";
+import { useBreadcrumbContext } from "@/components/layout/breadcrumb-context";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/input";
@@ -121,21 +125,35 @@ export interface RfqWizardInitialData {
 }
 
 const STEPS = [
-  { num: 1, title: "Buyer & Order" },
-  { num: 2, title: "Cost & Pricing" },
-  { num: 3, title: "Production & Materials" },
-  { num: 4, title: "Freight & Terms" },
-  { num: 5, title: "Payment & Liquidity" },
-  { num: 6, title: "Review & Evaluate" },
+  { num: 1, title: "What does the buyer want?" },
+  { num: 2, title: "What will it cost you?" },
+  { num: 3, title: "Can you have it ready on time?" },
+  { num: 4, title: "Who pays for shipping?" },
+  { num: 5, title: "When does money move?" },
+  { num: 6, title: "Review the order" },
 ];
 
-export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData }) {
+export function RfqWizard({
+  initialData,
+  initialProductId,
+}: {
+  initialData?: RfqWizardInitialData;
+  initialProductId?: string;
+}) {
   const router = useRouter();
+  const { setBreadcrumbOverride, resetBreadcrumbOverride } = useBreadcrumbContext();
   const [step, setStep] = useState(1);
   const [saving, setSaving] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<
+    "IDLE" | "UNSAVED" | "SAVING" | "SAVED" | "FAILED" | "CONFLICT"
+  >("IDLE");
+  const [lastSavedLabel, setLastSavedLabel] = useState<string | null>(null);
+  const [currencyChangedWarning, setCurrencyChangedWarning] = useState(false);
+  const [pendingEvalKey, setPendingEvalKey] = useState<string | null>(null);
   const [appliedCompanyDefaults, setAppliedCompanyDefaults] = useState(false);
+  const [appliedInitialProduct, setAppliedInitialProduct] = useState(false);
   const [restoredDraftNotice, setRestoredDraftNotice] = useState(false);
   const DRAFT_KEY = "meridia:new-rfq-draft-v1";
 
@@ -155,31 +173,37 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
     queryFn: async () => (await fetch("/api/production/resources")).json(),
   });
 
-  const products = (productsData?.products || []) as Array<{
-    id: string;
-    sku: string;
-    name: string;
-    unit: string;
-    materialType: string;
-    typicalBatchSize: number;
-    standardScrapPct: string;
-    defaultQaDays: number;
-    defaultPackagingDays: number;
-    costHistories: Array<{
-      id: string;
-      unitCost: string;
-      currency: CurrencyCode;
-      effectiveDate: string;
-    }>;
-    operations: Array<{
-      sequence: number;
-      operationName: string;
-      resource: { code: string; name: string };
-      cycleTimeMinutes: string;
-      setupTimeMinutes: string;
-    }>;
-    defaultResource?: { code: string; name: string } | null;
-  }>;
+  const products = useMemo(
+    () =>
+      (productsData?.products || []) as Array<{
+        id: string;
+        sku: string;
+        name: string;
+        unit: string;
+        materialType: string;
+        typicalBatchSize: number;
+        standardScrapPct: string;
+        defaultQaDays: number;
+        defaultPackagingDays: number;
+        costHistories: Array<{
+          id: string;
+          effectiveDate: string;
+          batchQuantity: number;
+          unitCost: string;
+          currency: CurrencyCode;
+          costSource: string;
+        }>;
+        operations: Array<{
+          sequence: number;
+          operationName: string;
+          resource: { code: string; name: string };
+          cycleTimeMinutes: string;
+          setupTimeMinutes: string;
+        }>;
+        defaultResource?: { code: string; name: string } | null;
+      }>,
+    [productsData?.products]
+  );
 
   const settings = companyData?.settings;
   const baseCurrency: CurrencyCode = companyData?.company?.baseCurrency || "INR";
@@ -364,6 +388,35 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
     }
   }, [form, dirty, initialData]);
 
+  // Set human-readable breadcrumb on existing RFQ edit page
+  useEffect(() => {
+    if (initialData?.rfqNumber) {
+      setBreadcrumbOverride({ entityLabel: initialData.rfqNumber });
+    }
+    return () => resetBreadcrumbOverride();
+  }, [initialData?.rfqNumber]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Preselect newly created product when navigated from Setup step 4
+  useEffect(() => {
+    if (initialData || appliedInitialProduct || !initialProductId || products.length === 0) {
+      return;
+    }
+    const found = products.find((p) => p.id === initialProductId);
+    if (!found) return;
+    setAppliedInitialProduct(true);
+    setForm((prev) => {
+      if (prev.lineItems[0]?.productId) return prev;
+      const nextLines = [...prev.lineItems];
+      nextLines[0] = {
+        ...nextLines[0]!,
+        productId: found.id,
+        unit: found.unit,
+        quantity: String(found.typicalBatchSize),
+      };
+      return { ...prev, lineItems: nextLines };
+    });
+  }, [initialData, appliedInitialProduct, initialProductId, products]);
+
   // Unsaved-change browser guard
   useEffect(() => {
     const handler = (e: BeforeUnloadEvent) => {
@@ -378,6 +431,8 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
 
   const updateForm = (updater: (prev: RfqWizardInitialData) => RfqWizardInitialData) => {
     setDirty(true);
+    setSaveStatus("UNSAVED");
+    setPendingEvalKey(null);
     setForm(updater);
   };
 
@@ -595,6 +650,7 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
     if (!validateMinimumFields()) return;
     if (andEvaluate) setEvaluating(true);
     else setSaving(true);
+    setSaveStatus("SAVING");
 
     try {
       const payload = buildApiPayload(
@@ -610,12 +666,23 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
       });
       const saveJson = await saveRes.json();
       if (!saveRes.ok) {
+        setSaveStatus(saveRes.status === 409 ? "CONFLICT" : "FAILED");
         toast.error(saveJson.error?.message || "Failed to save RFQ");
         return;
       }
 
       const savedRfqId = saveJson.rfq.id as string;
       setDirty(false);
+      setSaveStatus("SAVED");
+      setLastSavedLabel(
+        new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      );
+      setForm((prev) => ({
+        ...prev,
+        id: savedRfqId,
+        rfqNumber: saveJson.rfq.rfqNumber ?? prev.rfqNumber,
+        editRevision: saveJson.rfq.editRevision ?? prev.editRevision,
+      }));
       if (!initialData) {
         try {
           sessionStorage.removeItem(DRAFT_KEY);
@@ -631,25 +698,30 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         return;
       }
 
+      const evalKey = pendingEvalKey ?? crypto.randomUUID();
+      setPendingEvalKey(evalKey);
       const evalRes = await fetch(`/api/rfqs/${savedRfqId}/evaluate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           expectedEditRevision: saveJson.rfq.editRevision,
-          idempotencyKey: crypto.randomUUID(),
+          idempotencyKey: evalKey,
         }),
       });
       const evalJson = await evalRes.json();
       if (!evalRes.ok) {
+        setSaveStatus(evalRes.status === 409 ? "CONFLICT" : "FAILED");
         toast.error(evalJson.error?.message || "Evaluation failed");
         return;
       }
 
+      setPendingEvalKey(null);
       toast.success(
         `Evaluated ${saveJson.rfq.rfqNumber} -> ${evalJson.result.primaryDecision}`
       );
       router.push(`/evaluations/${evalJson.evaluationId}`);
     } catch {
+      setSaveStatus("FAILED");
       toast.error("Network error while saving/evaluating RFQ");
     } finally {
       setSaving(false);
@@ -662,11 +734,113 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
     0
   );
 
+  // Live pre-evaluation completeness checks linked directly to fields
+  const wizardIssues: WizardIssue[] = [];
+  if (!form.buyerName.trim() || !form.buyerCountry.trim()) {
+    wizardIssues.push({
+      step: 1,
+      label: "Buyer identity missing",
+      detail: "Enter buyer name and country before saving.",
+    });
+  }
+  if (form.lineItems.some((l) => !l.productId || Number(l.quantity) <= 0)) {
+    wizardIssues.push({
+      step: 1,
+      label: "Product selection incomplete",
+      detail: "Choose a product and positive quantity for every line.",
+    });
+  }
+  if (form.lineItems.some((l) => !l.buyerOfferedPrice.trim())) {
+    wizardIssues.push({
+      step: 1,
+      label: "Buyer offer omitted",
+      detail: "Meridia will calculate a target quote and return NEED INPUT.",
+    });
+  }
+  for (let i = 0; i < form.lineItems.length; i++) {
+    const li = form.lineItems[i]!;
+    const prod = products.find((p) => p.id === li.productId);
+    if (li.costSelectionMethod === "MANUAL" && !li.manualUnitCostOverride.trim()) {
+      wizardIssues.push({
+        step: 2,
+        label: `Line ${i + 1}: Manual unit cost blank`,
+        detail: "Enter manual cost override or switch to a historical cost method.",
+      });
+    } else if (
+      li.costSelectionMethod !== "MANUAL" &&
+      prod &&
+      prod.costHistories.length === 0
+    ) {
+      wizardIssues.push({
+        step: 2,
+        label: `Line ${i + 1}: No cost history on ${prod.sku}`,
+        detail: "Add historical costs or switch to Manual Unit Cost Override.",
+      });
+    }
+  }
+  if (
+    form.freight.responsibility !== "BUYER_PAID" &&
+    !form.freight.expenses.some((e) => e.responsibleParty === "EXPORTER") &&
+    !form.freight.confirmedZeroExporterFreight
+  ) {
+    wizardIssues.push({
+      step: 4,
+      label: "Exporter freight unpriced",
+      detail: "Add exporter shipping expense(s) or explicitly confirm ₹0.",
+    });
+  }
+  for (const ms of form.paymentTerms.milestones) {
+    if (
+      (ms.triggerEvent === "SHIPMENT_DATE" ||
+        ms.triggerEvent === "BILL_OF_LADING" ||
+        ms.triggerEvent === "FIXED_DATE") &&
+      !ms.expectedDate.trim()
+    ) {
+      wizardIssues.push({
+        step: 5,
+        label: `Payment date missing (${ms.triggerEvent.replace(/_/g, " ")})`,
+        detail: `Enter an explicit expected receipt date for "${ms.description}".`,
+      });
+    }
+  }
+  const hasFixedMs = form.paymentTerms.milestones.some((m) => m.fixedAmount.trim() !== "");
+  const hasPctMs = form.paymentTerms.milestones.some((m) => m.percentage.trim() !== "");
+  if (hasFixedMs && hasPctMs) {
+    wizardIssues.push({
+      step: 5,
+      label: "Mixed percentage and fixed milestones",
+      detail: "Use all percentages summing to 100% or all fixed amounts.",
+    });
+  } else if (hasPctMs && Math.abs(milestonePctSum - 100) > 0.01) {
+    wizardIssues.push({
+      step: 5,
+      label: `Milestones sum to ${milestonePctSum.toFixed(1)}%`,
+      detail: "Adjust percentages so they total 100%.",
+    });
+  }
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
+      {saveStatus === "CONFLICT" && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900">
+          <span>
+            This order was modified in another session. Reload the latest saved version before saving or evaluating.
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => window.location.reload()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Reload latest
+          </Button>
+        </div>
+      )}
+
       {restoredDraftNotice && !initialData && (
         <div className="flex items-center justify-between rounded-md border border-teal-200 bg-teal-50/70 px-3 py-2 text-xs text-teal-900">
-          <span>Restored your unsaved RFQ draft from this browser session.</span>
+          <span>Restored your unsaved draft from this browser session.</span>
           <Button
             type="button"
             variant="ghost"
@@ -679,6 +853,7 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
               }
               setRestoredDraftNotice(false);
               setDirty(false);
+              setSaveStatus("IDLE");
               window.location.reload();
             }}
           >
@@ -686,9 +861,22 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
           </Button>
         </div>
       )}
-      {/* Step Indicator */}
+
+      {/* Step Indicator + Live Save State */}
       <Card>
-        <CardContent className="p-3">
+        <CardContent className="p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="text-slate-500">
+              Step {step} of 6 · {STEPS[step - 1]?.title}
+            </span>
+            <span className="font-medium text-slate-600">
+              {saveStatus === "SAVING" && "Saving draft..."}
+              {saveStatus === "SAVED" && `Saved${lastSavedLabel ? ` at ${lastSavedLabel}` : ""}`}
+              {saveStatus === "UNSAVED" && "Unsaved changes"}
+              {saveStatus === "FAILED" && "Save failed — retry"}
+              {saveStatus === "CONFLICT" && "Version conflict detected"}
+            </span>
+          </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
             {STEPS.map((s) => {
               const active = step === s.num;
@@ -699,7 +887,7 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                   type="button"
                   onClick={() => setStep(s.num)}
                   className={cn(
-                    "flex items-center gap-2 rounded-md border px-3 py-2 text-left transition-colors",
+                    "flex items-center gap-2 rounded-md border px-2.5 py-2 text-left transition-colors",
                     active
                       ? "border-teal-600 bg-teal-50/70 text-teal-900"
                       : completed
@@ -719,7 +907,7 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                   >
                     {s.num}
                   </span>
-                  <span className="text-xs font-medium truncate">{s.title}</span>
+                  <span className="text-xs font-medium leading-tight">{s.title}</span>
                 </button>
               );
             })}
@@ -727,12 +915,17 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         </CardContent>
       </Card>
 
-      {/* STEP 1: BUYER & ORDER INFO */}
-      {step === 1 && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Step 1 — Buyer & Order Information</CardTitle>
-          </CardHeader>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <div className="lg:col-span-8 space-y-5">
+          {/* STEP 1: WHAT DOES THE BUYER WANT? */}
+          {step === 1 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Step 1 — What does the buyer want?</CardTitle>
+                <p className="text-xs text-slate-500">
+                  An RFQ (Request for Quotation) records what the buyer wants, their offered price (if shared), order currency, and when the order must leave your factory.
+                </p>
+              </CardHeader>
           <CardContent className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="space-y-1.5">
@@ -791,6 +984,9 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                   value={form.orderCurrency}
                   onChange={(e) => {
                     const nextCur = e.target.value as CurrencyCode;
+                    if (nextCur !== form.orderCurrency) {
+                      setCurrencyChangedWarning(true);
+                    }
                     updateForm((p) => ({
                       ...p,
                       orderCurrency: nextCur,
@@ -841,28 +1037,6 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
             </div>
 
             {/* Line Items */}
-            {form.freight.responsibility !== "BUYER_PAID" &&
-              !form.freight.expenses.some((e) => e.responsibleParty === "EXPORTER") && (
-                <label className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(form.freight.confirmedZeroExporterFreight)}
-                    onChange={(e) =>
-                      updateForm((p) => ({
-                        ...p,
-                        freight: {
-                          ...p.freight,
-                          confirmedZeroExporterFreight: e.target.checked,
-                        },
-                      }))
-                    }
-                  />
-                  <span>
-                    Explicitly confirm ₹0 / zero exporter-borne freight expenses (otherwise an unpriced {form.freight.responsibility} freight line returns NEED INPUT).
-                  </span>
-                </label>
-              )}
-
             <div className="border-t border-slate-100 pt-4">
               <div className="flex items-center justify-between mb-3">
                 <div>
@@ -1050,11 +1224,14 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         </Card>
       )}
 
-      {/* STEP 2: COST & PROFITABILITY */}
+      {/* STEP 2: WHAT WILL IT COST YOU? */}
       {step === 2 && (
         <Card>
           <CardHeader>
-            <CardTitle>Step 2 — Cost Source & Profitability Assumptions</CardTitle>
+            <CardTitle>Step 2 — What will it cost you?</CardTitle>
+            <p className="text-xs text-slate-500">
+              Review the source, date, and currency of historical costs, add per-order expenses, and set your target margin. Missing cost records never default to zero.
+            </p>
           </CardHeader>
           <CardContent className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 rounded-md border border-slate-200 bg-slate-50/70 p-4">
@@ -1144,7 +1321,7 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                           {(prod?.costHistories || []).map((ch) => (
                             <option key={ch.id} value={ch.id}>
                               {toIsoDate(ch.effectiveDate)} —{" "}
-                              {formatMoney(ch.unitCost, ch.currency)}
+                              {formatMoney(ch.unitCost, ch.currency)} ({ch.costSource}, {ch.batchQuantity} batch)
                             </option>
                           ))}
                         </Select>
@@ -1237,6 +1414,30 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                       />
                     </div>
                   </div>
+                  {prod && li.costSelectionMethod !== "MANUAL" && (
+                    <div className="rounded bg-slate-50 border border-slate-100 px-3 py-2 text-[11px] text-slate-600 flex flex-wrap gap-3">
+                      {prod.costHistories.length > 0 ? (
+                        <>
+                          <span>
+                            Latest record:{" "}
+                            <strong className="text-slate-800">
+                              {formatMoney(
+                                prod.costHistories[0]!.unitCost,
+                                prod.costHistories[0]!.currency
+                              )}
+                            </strong>
+                          </span>
+                          <span>Date: {toIsoDate(prod.costHistories[0]!.effectiveDate)}</span>
+                          <span>Source: {prod.costHistories[0]!.costSource}</span>
+                          <span>Batch size: {prod.costHistories[0]!.batchQuantity} {prod.unit}</span>
+                        </>
+                      ) : (
+                        <span className="text-amber-700 font-medium">
+                          No historical cost records found for {prod.sku}. Enter a Manual Unit Cost Override or add historical costs before expecting an ACCEPT/REPRICE decision.
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1244,11 +1445,14 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         </Card>
       )}
 
-      {/* STEP 3: PRODUCTION & MATERIALS */}
+      {/* STEP 3: CAN YOU HAVE IT READY ON TIME? */}
       {step === 3 && (
         <Card>
           <CardHeader>
-            <CardTitle>Step 3 — Production Schedule, QA & Raw Materials</CardTitle>
+            <CardTitle>Step 3 — Can you have it ready on time?</CardTitle>
+            <p className="text-xs text-slate-500">
+              Cargo-ready means finished manufacturing, QA inspection, and export packing are complete and goods are ready for dispatch from your factory.
+            </p>
           </CardHeader>
           <CardContent className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 rounded-md border border-slate-200 bg-slate-50/70 p-4">
@@ -1306,28 +1510,6 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
               </span>
               . Hypothetical RFQ evaluation respects existing confirmed commitments without reserving capacity permanently.
             </div>
-
-            {form.freight.responsibility !== "BUYER_PAID" &&
-              !form.freight.expenses.some((e) => e.responsibleParty === "EXPORTER") && (
-                <label className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(form.freight.confirmedZeroExporterFreight)}
-                    onChange={(e) =>
-                      updateForm((p) => ({
-                        ...p,
-                        freight: {
-                          ...p.freight,
-                          confirmedZeroExporterFreight: e.target.checked,
-                        },
-                      }))
-                    }
-                  />
-                  <span>
-                    Explicitly confirm ₹0 / zero exporter-borne freight expenses (otherwise an unpriced {form.freight.responsibility} freight line returns NEED INPUT).
-                  </span>
-                </label>
-              )}
 
             <div className="border-t border-slate-100 pt-4">
               <div className="flex items-center justify-between mb-3">
@@ -1617,11 +1799,14 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         </Card>
       )}
 
-      {/* STEP 4: FREIGHT & COMMERCIAL TERMS */}
+      {/* STEP 4: WHO PAYS FOR SHIPPING? */}
       {step === 4 && (
         <Card>
           <CardHeader>
-            <CardTitle>Step 4 — Freight Responsibility & Logistics Expenses</CardTitle>
+            <CardTitle>Step 4 — Who pays for shipping?</CardTitle>
+            <p className="text-xs text-slate-500">
+              Buyer-paid freight is excluded from your costs. Exporter-paid freight affects both margin and cash flow. Distinguish confirmed zero freight from unknown shipping charges.
+            </p>
           </CardHeader>
           <CardContent className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1904,11 +2089,14 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         </Card>
       )}
 
-      {/* STEP 5: PAYMENT & WORKING CAPITAL */}
+      {/* STEP 5: WHEN DOES MONEY MOVE? */}
       {step === 5 && (
         <Card>
           <CardHeader>
-            <CardTitle>Step 5 — Buyer Payment Terms & Working Capital</CardTitle>
+            <CardTitle>Step 5 — When does money move?</CardTitle>
+            <p className="text-xs text-slate-500">
+              Money IN (buyer advance and balance receipts) is compared chronologically against Money OUT (raw material purchases from Step 3, manufacturing, and exporter freight) and your available funds.
+            </p>
           </CardHeader>
           <CardContent className="space-y-5">
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
@@ -2236,106 +2424,153 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         </Card>
       )}
 
-      {/* STEP 6: REVIEW & EVALUATE */}
+      {/* STEP 6: REVIEW THE ORDER */}
       {step === 6 && (
         <Card>
           <CardHeader>
-            <CardTitle>Step 6 — Review Inputs & Run Deterministic Evaluation</CardTitle>
+            <CardTitle>Step 6 — Review the order</CardTitle>
+            <p className="text-xs text-slate-500">
+              Verify exact values entered across all five questions before running the authoritative evaluation engines.
+            </p>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="rounded-md border border-slate-200 p-4 space-y-2 text-xs">
-                <div className="font-semibold text-slate-900">Buyer & Commercial Summary</div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Buyer:</span>
-                  <span className="font-medium">
-                    {form.buyerName || "—"} ({form.buyerCountry || "—"})
-                  </span>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="rounded-md border border-slate-200 p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-900">1. What the buyer wants</span>
+                  <button type="button" onClick={() => setStep(1)} className="text-teal-700 font-medium hover:underline">Edit</button>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Currency / Incoterm:</span>
-                  <span className="font-medium">
-                    {form.orderCurrency} · {form.incoterm || "—"} ({form.freight.responsibility})
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Requested Cargo-Ready:</span>
-                  <span className="font-medium">{form.requestedCargoReadyDate}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Product Lines:</span>
-                  <span className="font-medium">{form.lineItems.length} line(s)</span>
-                </div>
+                <div>Buyer: <strong>{form.buyerName || "—"}</strong> ({form.buyerCountry || "—"})</div>
+                <div>Currency: <strong>{form.orderCurrency}</strong> · Confirm: {form.expectedOrderConfirmDate || form.rfqDate}</div>
+                <div>Requested cargo-ready: <strong>{form.requestedCargoReadyDate}</strong></div>
+                <div>Lines: {form.lineItems.map((l) => {
+                  const pr = products.find((p) => p.id === l.productId);
+                  return `${pr?.sku ?? "Product"} × ${l.quantity} ${l.unit}${l.buyerOfferedPrice ? ` @ ${l.buyerOfferedPrice} ${form.orderCurrency}` : " (offer omitted)"}`;
+                }).join("; ")}</div>
               </div>
 
-              <div className="rounded-md border border-slate-200 p-4 space-y-2 text-xs">
-                <div className="font-semibold text-slate-900">Readiness & Checks</div>
-                {!form.buyerName || form.lineItems.some((l) => !l.productId) ? (
-                  <div className="flex items-start gap-2 text-amber-700">
-                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                    <span>Buyer details or product selections are incomplete.</span>
-                  </div>
-                ) : (
-                  <div className="flex items-start gap-2 text-emerald-700">
-                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
-                    <span>
-                      Core RFQ details ready. All financial, production, and cash-flow calculations will run authoritatively on the server.
-                    </span>
-                  </div>
-                )}
-                {form.lineItems.some((l) => !l.buyerOfferedPrice) && (
-                  <div className="text-slate-600">
-                    Note: Buyer offered price is omitted on at least one line; the engine will compute minimum safe quote and return NEED INPUT.
-                  </div>
-                )}
+              <div className="rounded-md border border-slate-200 p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-900">2. Cost & margin policy</span>
+                  <button type="button" onClick={() => setStep(2)} className="text-teal-700 font-medium hover:underline">Edit</button>
+                </div>
+                <div>Target margin: <strong>{form.targetMarginOverride ? `${form.targetMarginOverride}% override` : `${settings ? (Number(settings.defaultTargetMargin) * 100).toFixed(1) : "20.0"}% company default`}</strong></div>
+                <div>Floor margin: {settings ? `${(Number(settings.minAcceptableMargin) * 100).toFixed(1)}%` : "12.0%"} · Tolerance: {settings ? `${(Number(settings.marginTolerance ?? 0) * 100).toFixed(2)} pp` : "0.00 pp"}</div>
+                <div>Line methods: {form.lineItems.map((l, i) => `L${i + 1}: ${l.costSelectionMethod}${l.costSelectionMethod === "MANUAL" ? ` (${l.manualUnitCostOverride || "missing"} ${baseCurrency})` : ""}`).join(", ")}</div>
+              </div>
+
+              <div className="rounded-md border border-slate-200 p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-900">3. Schedule, QA & materials</span>
+                  <button type="button" onClick={() => setStep(3)} className="text-teal-700 font-medium hover:underline">Edit</button>
+                </div>
+                <div>QA / Pack / Buffer: {form.qaDurationDaysOverride || settings?.defaultQaDurationDays || 2}d / {form.packagingDurationDaysOverride || settings?.defaultPackagingDurationDays || 1}d / {form.productionBufferDaysOverride || settings?.defaultProductionBufferDays || 2}d</div>
+                <div>Material requirements: {form.materials.length > 0 ? `${form.materials.length} row(s)` : "None attached (assumes stock on order)"}</div>
+              </div>
+
+              <div className="rounded-md border border-slate-200 p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-900">4–5. Shipping & payment timing</span>
+                  <button type="button" onClick={() => setStep(5)} className="text-teal-700 font-medium hover:underline">Edit</button>
+                </div>
+                <div>Freight: <strong>{form.freight.responsibility.replace(/_/g, " ")}</strong> ({form.freight.expenses.length} itemized charge{form.freight.expenses.length === 1 ? "" : "s"})</div>
+                <div>Milestones: {form.paymentTerms.milestones.map((m) => `${m.percentage ? `${m.percentage}%` : m.fixedAmount ? `${m.fixedAmount} ${m.currency}` : "—"} (${m.triggerEvent.replace(/_/g, " ")})`).join(" · ")}</div>
+                <div>WC override: {form.availableWorkingCapitalOverride ? formatMoney(form.availableWorkingCapitalOverride, baseCurrency) : `Company default (${settings ? formatMoney(settings.availableWorkingCapital, baseCurrency) : "INR"})`}</div>
               </div>
             </div>
+
+            {wizardIssues.length > 0 && (
+              <div className="rounded-md border border-amber-200 bg-amber-50 p-3.5 space-y-2 text-xs">
+                <div className="font-semibold text-amber-950">
+                  Outstanding items flagged before evaluation ({wizardIssues.length})
+                </div>
+                <div className="space-y-1.5">
+                  {wizardIssues.map((iss, idx) => (
+                    <div key={idx} className="flex items-center justify-between gap-2 text-amber-900">
+                      <span>• <strong>{iss.label}:</strong> {iss.detail}</span>
+                      <button
+                        type="button"
+                        onClick={() => setStep(iss.step)}
+                        className="shrink-0 font-semibold text-teal-800 hover:underline"
+                      >
+                        Go to Step {iss.step}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </CardContent>
         </Card>
       )}
 
-      {/* Navigation Footer */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={step <= 1}
-            onClick={() => setStep((s) => Math.max(1, s - 1))}
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Previous
-          </Button>
-          {step < 6 && (
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setStep((s) => Math.min(6, s + 1))}
-            >
-              Next Step
-              <ArrowRight className="h-4 w-4" />
-            </Button>
-          )}
+          {/* Navigation Footer */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={step <= 1}
+                onClick={() => setStep((s) => Math.max(1, s - 1))}
+              >
+                <ArrowLeft className="h-4 w-4" />
+                Back
+              </Button>
+              {step < 6 && (
+                <Button
+                  type="button"
+                  onClick={() => setStep((s) => Math.min(6, s + 1))}
+                >
+                  Continue
+                  <ArrowRight className="h-4 w-4" />
+                </Button>
+              )}
+              {step < 6 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setStep(6)}
+                >
+                  Jump to Review
+                </Button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={saving || evaluating}
+                onClick={() => handleSave(false)}
+              >
+                <Save className="h-4 w-4" />
+                {saving ? "Saving..." : "Save draft"}
+              </Button>
+              {step === 6 && (
+                <Button
+                  type="button"
+                  disabled={saving || evaluating}
+                  onClick={() => handleSave(true)}
+                >
+                  <Play className="h-4 w-4" />
+                  {evaluating ? "Running engines..." : "Evaluate order"}
+                </Button>
+              )}
+            </div>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={saving || evaluating}
-            onClick={() => handleSave(false)}
-          >
-            <Save className="h-4 w-4" />
-            {saving ? "Saving..." : "Save Draft"}
-          </Button>
-          <Button
-            type="button"
-            disabled={saving || evaluating}
-            onClick={() => handleSave(true)}
-          >
-            <Play className="h-4 w-4" />
-            {evaluating ? "Running Engines..." : "Evaluate RFQ"}
-          </Button>
+        <div className="lg:col-span-4">
+          <RfqSummaryRail
+            form={form}
+            products={products}
+            baseCurrency={baseCurrency}
+            issues={wizardIssues}
+            currencyChangedWarning={currencyChangedWarning}
+            onDismissCurrencyWarning={() => setCurrencyChangedWarning(false)}
+            onJumpToStep={(targetStep) => setStep(targetStep)}
+          />
         </div>
       </div>
     </div>

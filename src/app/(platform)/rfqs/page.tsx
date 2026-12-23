@@ -35,7 +35,7 @@ export default function RfqsPage() {
   });
   const baseCurrency: CurrencyCode = meData?.user?.company?.baseCurrency || "INR";
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["rfqs", search, status, decision, page],
     queryFn: async () => {
       const qs = new URLSearchParams({
@@ -50,6 +50,8 @@ export default function RfqsPage() {
       return res.json();
     },
   });
+
+  const hasFilters = Boolean(search || status || decision);
 
   const duplicateMutation = useMutation({
     mutationFn: async (rfqId: string) => {
@@ -167,7 +169,16 @@ export default function RfqsPage() {
 
       <Card>
         <CardContent className="p-0 overflow-x-auto">
-          {isLoading ? (
+          {isError ? (
+            <div className="py-12 px-4 text-center space-y-2">
+              <div className="text-sm font-medium text-red-700">
+                Could not load RFQs right now.
+              </div>
+              <Button variant="outline" size="sm" onClick={() => refetch()}>
+                Retry
+              </Button>
+            </div>
+          ) : isLoading ? (
             <div className="p-6 space-y-2">
               {Array.from({ length: 6 }).map((_, i) => (
                 <Skeleton key={i} className="h-10" />
@@ -176,13 +187,33 @@ export default function RfqsPage() {
           ) : rfqs.length === 0 ? (
             <div className="py-14 text-center">
               <FileText className="h-8 w-8 mx-auto text-slate-300 mb-2" />
-              <div className="text-sm font-medium text-slate-700">No RFQs found</div>
+              <div className="text-sm font-medium text-slate-700">
+                {hasFilters ? "No matching RFQs found" : "No RFQs found"}
+              </div>
               <p className="text-xs text-slate-500 mt-1">
-                Create a new RFQ evaluation to assess profitability, capacity, and working capital.
+                {hasFilters
+                  ? "Adjust your search or clear active filters to inspect your enquiries."
+                  : "Create a new order evaluation to assess profitability, capacity, and working capital."}
               </p>
-              <Button asChild size="sm" className="mt-4">
-                <Link href="/evaluate/new">Create New Evaluation</Link>
-              </Button>
+              <div className="mt-4 flex justify-center gap-2">
+                {hasFilters && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setSearch("");
+                      setStatus("");
+                      setDecision("");
+                      setPage(1);
+                    }}
+                  >
+                    Clear filters
+                  </Button>
+                )}
+                <Button asChild size="sm">
+                  <Link href="/evaluate/new">Evaluate an order</Link>
+                </Button>
+              </div>
             </div>
           ) : (
             <table className="w-full text-left text-xs">

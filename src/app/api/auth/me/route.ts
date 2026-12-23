@@ -20,6 +20,7 @@ export async function GET() {
         email: true,
         name: true,
         role: true,
+        onboardingDismissed: true,
         company: {
           select: {
             id: true,
@@ -42,6 +43,7 @@ export async function GET() {
 
 const UpdateProfileSchema = z.object({
   name: z.string().trim().min(2).max(100).optional(),
+  onboardingDismissed: z.boolean().optional(),
   currentPassword: z.string().optional(),
   newPassword: z.string().min(8).max(128).optional(),
 });
@@ -56,8 +58,15 @@ export async function PATCH(request: Request) {
       where: { id: session.userId },
     });
 
-    const updates: { name?: string; passwordHash?: string } = {};
+    const updates: {
+      name?: string;
+      onboardingDismissed?: boolean;
+      passwordHash?: string;
+    } = {};
     if (data.name) updates.name = data.name;
+    if (data.onboardingDismissed !== undefined) {
+      updates.onboardingDismissed = data.onboardingDismissed;
+    }
 
     let passwordChanged = false;
     if (data.newPassword) {
@@ -75,7 +84,14 @@ export async function PATCH(request: Request) {
     const updated = await prisma.user.update({
       where: { id: user.id },
       data: updates,
-      select: { id: true, email: true, name: true, role: true, companyId: true },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        companyId: true,
+        onboardingDismissed: true,
+      },
     });
 
     if (passwordChanged) {

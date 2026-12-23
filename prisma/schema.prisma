@@ -197,9 +197,10 @@ model User {
   companyId    String
   email        String   @unique
   name         String
-  passwordHash String
-  role         String   @default("ADMIN")
-  createdAt    DateTime @default(now())
+  passwordHash        String
+  role                String   @default("ADMIN")
+  onboardingDismissed Boolean  @default(false)
+  createdAt           DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
   company     Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)

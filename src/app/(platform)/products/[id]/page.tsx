@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
+import { useBreadcrumbContext } from "@/components/layout/breadcrumb-context";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Edit3, Plus, Save, Trash2, X } from "lucide-react";
 import {
@@ -33,6 +34,7 @@ interface EditableOperation {
 export default function ProductDetailPage() {
   const params = useParams<{ id: string }>();
   const queryClient = useQueryClient();
+  const { setBreadcrumbOverride, resetBreadcrumbOverride } = useBreadcrumbContext();
   const [editing, setEditing] = useState(false);
 
   const { data, isLoading } = useQuery({
@@ -43,6 +45,13 @@ export default function ProductDetailPage() {
       return res.json();
     },
   });
+
+  useEffect(() => {
+    if (data?.product?.sku) {
+      setBreadcrumbOverride({ entityLabel: data.product.sku });
+    }
+    return () => resetBreadcrumbOverride();
+  }, [data?.product?.sku]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const { data: resData } = useQuery({
     queryKey: ["production-resources-for-product"],

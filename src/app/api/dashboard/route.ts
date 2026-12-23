@@ -49,12 +49,29 @@ export async function GET(request: Request) {
         evaluations: {
           where: { isLatest: true },
           take: 1,
+          include: {
+            reasons: {
+              where: { severity: "BLOCKING" },
+              take: 5,
+            },
+            snapshot: {
+              select: { calculationsSnapshotJson: true },
+            },
+          },
         },
       },
       orderBy: { rfqDate: "desc" },
     });
 
-    const [resources, commitments, products, settings] = await Promise.all([
+    const [
+      resources,
+      commitments,
+      products,
+      settings,
+      productsWithCostCount,
+      unfilteredRfqs,
+      settingsAudit,
+    ] = await Promise.all([
       prisma.productionResource.findMany({
         where: { companyId: session.companyId, isActive: true },
       }),
@@ -65,10 +82,37 @@ export async function GET(request: Request) {
       prisma.product.findMany({
         where: { companyId: session.companyId, isArchived: false },
         select: { id: true, name: true, sku: true },
-        orderBy: { name: "asc" },
+        orderBy: { createdAt: "desc" },
       }),
       prisma.companySettings.findUnique({
         where: { companyId: session.companyId },
+      }),
+      prisma.product.count({
+        where: {
+          companyId: session.companyId,
+          isArchived: false,
+          costHistories: { some: {} },
+        },
+      }),
+      prisma.rFQ.findMany({
+        where: { companyId: session.companyId, status: { not: "ARCHIVED" } },
+        select: {
+          id: true,
+          rfqNumber: true,
+          buyerName: true,
+          status: true,
+          latestDecision: true,
+          requestedCargoReadyDate: true,
+          orderCurrency: true,
+        },
+      }),
+      prisma.auditLog.findFirst({
+        where: {
+          companyId: session.companyId,
+          entityType: "COMPANY_SETTINGS",
+          action: "UPDATED",
+        },
+        select: { id: true },
       }),
     ]);
 
@@ -262,9 +306,136 @@ export async function GET(request: Request) {
 
     const uniqueBuyers = Array.from(new Set(rfqs.map((r) => r.buyerName))).sort();
 
+    // Build Attention Queue from filtered RFQs (non-ACCEPT evaluations + unfinished drafts)
+    const attentionQueue = rfqs
+      .filter((r) => {
+        const latest = r.evaluations[0];
+        if (!latest) return true; // Draft or ready without evaluation
+        return latest.primaryDecision !== "ACCEPT";
+      })
+      .map((r) => {
+        const latest = r.evaluations[0];
+        if (!latest) {
+          const estimatedOffer = r.lineItems.reduce((sum, li) => {
+            if (!li.buyerOfferedPrice) return sum;
+            return sum.plus(
+              new Decimal(li.quantity.toString()).mul(li.buyerOfferedPrice.toString())
+            );
+          }, new Decimal(0));
+          return {
+            rfqId: r.id,
+            evaluationId: null as string | null,
+            rfqNumber: r.rfqNumber,
+            buyerName: r.buyerName,
+            orderCurrency: r.orderCurrency,
+            orderValueOrder: estimatedOffer.gt(0) ? estimatedOffer.toFixed(2) : null,
+            requestedCargoReadyDate: r.requestedCargoReadyDate,
+            recommendation: "DRAFT",
+            mainReason: "Draft order awaiting completion and evaluation.",
+            nextActionLabel: "Resume draft",
+            nextActionHref: `/rfqs/${r.id}`,
+          };
+        }
+
+        const calcPricing = (
+          latest.snapshot?.calculationsSnapshotJson as {
+            pricing?: {
+              offeredOrderValueOrder?: string | null;
+              minimumSafeOrderValueOrder?: string | null;
+            };
+          } | null
+        )?.pricing;
+        const orderVal =
+          calcPricing?.offeredOrderValueOrder ??
+          calcPricing?.minimumSafeOrderValueOrder ??
+          null;
+
+        let nextActionLabel = "Review order";
+        let nextActionHref = `/evaluations/${latest.id}`;
+        if (latest.primaryDecision === "REPRICE") {
+          nextActionLabel = "Review counteroffer";
+        } else if (latest.primaryDecision === "CHANGE_DATE") {
+          nextActionLabel = "Review revised date";
+        } else if (latest.primaryDecision === "CHANGE_TERMS") {
+          nextActionLabel = "Review funding gap";
+        } else if (latest.primaryDecision === "NEED_INPUT") {
+          nextActionHref = `/rfqs/${r.id}`;
+          const blockingReasons = latest.reasons.filter(
+            (rs) => rs.severity === "BLOCKING" || rs.severity === "WARNING"
+          );
+          const primaryText = `${latest.mainBottleneck} ${blockingReasons
+            .map((rs) => `${rs.title} ${rs.explanation}`)
+            .join(" ")}`.toLowerCase();
+          if (
+            primaryText.includes("historical cost") ||
+            primaryText.includes("cost record") ||
+            primaryText.includes("unit cost")
+          ) {
+            nextActionLabel = "Add product cost";
+          } else if (
+            primaryText.includes("arrival") ||
+            primaryText.includes("lead time") ||
+            primaryText.includes("material date") ||
+            primaryText.includes("shortage")
+          ) {
+            nextActionLabel = "Add material date";
+          } else if (primaryText.includes("exchange rate") || primaryText.includes("fx")) {
+            nextActionLabel = "Add exchange rate";
+          } else if (
+            primaryText.includes("offered") ||
+            primaryText.includes("offer")
+          ) {
+            nextActionLabel = "Add buyer offer";
+          } else if (
+            primaryText.includes("payment") ||
+            primaryText.includes("shipment") ||
+            primaryText.includes("bill of lading")
+          ) {
+            nextActionLabel = "Add payment date";
+          } else {
+            nextActionLabel = "Complete missing fields";
+          }
+        }
+
+        return {
+          rfqId: r.id,
+          evaluationId: latest.id,
+          rfqNumber: r.rfqNumber,
+          buyerName: r.buyerName,
+          orderCurrency: r.orderCurrency,
+          orderValueOrder: orderVal,
+          requestedCargoReadyDate: r.requestedCargoReadyDate,
+          recommendation: latest.primaryDecision,
+          mainReason: latest.mainBottleneck,
+          nextActionLabel,
+          nextActionHref,
+        };
+      })
+      .slice(0, 12);
+
+    const unfilteredTotalRfqs = unfilteredRfqs.length;
+    const unfilteredDraftCount = unfilteredRfqs.filter(
+      (r) => !r.latestDecision && (r.status === "DRAFT" || r.status === "READY_FOR_EVALUATION")
+    ).length;
+    const unfilteredEvaluatedCount = unfilteredRfqs.filter(
+      (r) => r.status === "EVALUATED" || Boolean(r.latestDecision)
+    ).length;
+
+    const rulesConfigured = Boolean(settingsAudit) || Boolean(
+      settings &&
+        (Number(settings.defaultTargetMargin) !== 0.2 ||
+          Number(settings.minAcceptableMargin) !== 0.12 ||
+          Number(settings.marginTolerance) !== 0 ||
+          settings.maxOrderConcessionBase !== null ||
+          Number(settings.availableWorkingCapital) !== 1500000)
+    );
+
     return NextResponse.json({
       metrics: {
         totalRfqs: rfqs.length,
+        unfilteredTotalRfqs,
+        unfilteredDraftCount,
+        unfilteredEvaluatedCount,
         evaluatedCount,
         awaitingCount,
         decisionCounts,
@@ -278,6 +449,16 @@ export async function GET(request: Request) {
         monthlyEffectiveCapacityHours: totalMonthlyEffectiveCapacityHrs.toFixed(1),
         confirmedUtilizationPct: confirmedUtilizationPct.toFixed(1),
       },
+      setupStatus: {
+        rulesConfigured,
+        machinesCount: resources.length,
+        productsCount: products.length,
+        productsWithCostCount,
+        evaluatedCount: unfilteredEvaluatedCount,
+        draftCount: unfilteredDraftCount,
+        latestProductId: products[0]?.id ?? null,
+      },
+      attentionQueue,
       charts: {
         decisionDistribution: Object.entries(decisionCounts).map(
           ([decision, count]) => ({ decision, count })

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { addWorkingDays, toIsoDate, toUtcDate } from "../lib/dates/calendar";
 import { evaluateRfqPipeline } from "../modules/decisions/decision-engine";
+import { buildEvaluationPresentation } from "../modules/decisions/evaluation-presenter";
 import type { EvaluationPipelineInput } from "../modules/decisions/types";
 import { generateAlternativeScenarios } from "../modules/scenarios/scenario-engine";
+import { evaluateSampleOrder } from "../modules/sample/sample-order";
 
 function makeBaseInput(overrides?: Partial<EvaluationPipelineInput>): EvaluationPipelineInput {
   return {
@@ -784,6 +786,31 @@ export function runEngineRegressionTests() {
       assert.ok(sc100);
       assert.equal(sc100.parameters.revisedAdvancePct, 100);
       assert.equal(sc100.isFeasible, true);
+    })
+  );
+
+  results.push(
+    runTest("UX-S1: Sample order ₹480->₹500 ledger, peak cash (₹28k->₹27.5k) & presenter headline", () => {
+      const s480 = evaluateSampleOrder(480);
+      assert.equal(s480.result.primaryDecision, "REPRICE");
+      assert.equal(s480.result.pricing.offeredOrderValueOrder, "48000.00");
+      assert.equal(s480.result.pricing.minimumSafeOrderValueOrder, "50000.00");
+      assert.equal(s480.result.cashFlow.advanceAmountBase, "12000.00");
+      assert.equal(s480.result.cashFlow.peakCashRequirementBase, "28000.00");
+      assert.equal(s480.result.cashFlow.fundingGapBase, "0.00");
+      const p480 = buildEvaluationPresentation({ result: s480.result });
+      assert.ok(p480.headline.includes("REPRICE") && p480.headline.includes("500"));
+      assert.equal(p480.primaryActionLabel, "Compare counteroffer");
+      assert.ok(p480.profitCard.arithmeticFormula?.includes("16.67%"));
+
+      const s500 = evaluateSampleOrder(500);
+      assert.equal(s500.result.primaryDecision, "ACCEPT");
+      assert.equal(s500.result.pricing.offeredOrderValueOrder, "50000.00");
+      assert.equal(s500.result.pricing.estimatedProfitBase, "10000.00");
+      assert.equal(s500.result.cashFlow.advanceAmountBase, "12500.00");
+      assert.equal(s500.result.cashFlow.peakCashRequirementBase, "27500.00");
+      const p500 = buildEvaluationPresentation({ result: s500.result });
+      assert.ok(p500.headline.startsWith("ACCEPT"));
     })
   );
 

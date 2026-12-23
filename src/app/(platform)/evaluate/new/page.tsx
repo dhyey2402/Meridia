@@ -3,16 +3,23 @@ import { ArrowLeft } from "lucide-react";
 import { RfqWizard } from "@/components/forms/rfq-wizard";
 import { Button } from "@/components/ui/button";
 
-export default function NewEvaluationPage() {
+export default async function NewEvaluationPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ productId?: string }>;
+}) {
+  const sp = await searchParams;
+  const initialProductId = sp?.productId || undefined;
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-slate-900">
-            New Pre-Order RFQ Evaluation
+            Evaluate an export order
           </h1>
           <p className="text-xs text-slate-500">
-            Capture buyer enquiry inputs across cost, production, freight, and payment terms.
+            Enter buyer request details (RFQ), manufacturing cost, factory timing, shipping, and payment terms.
           </p>
         </div>
         <Button variant="outline" size="sm" asChild>
@@ -22,7 +29,7 @@ export default function NewEvaluationPage() {
           </Link>
         </Button>
       </div>
-      <RfqWizard />
+      <RfqWizard initialProductId={initialProductId} />
     </div>
   );
 }
