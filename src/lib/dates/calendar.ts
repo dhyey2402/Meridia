@@ -73,14 +73,60 @@ export function nextWorkingDay(
   return cursor;
 }
 
+export function previousWorkingDay(
+  date: Date,
+  workingDays: WeekdayCode[] = DEFAULT_WORKING_DAYS,
+  holidays: string[] = [],
+  maxLookback = 365
+): Date {
+  let cursor = toUtcDate(date);
+  for (let i = 0; i < maxLookback; i++) {
+    if (isWorkingDay(cursor, workingDays, holidays)) {
+      return cursor;
+    }
+    cursor = addCalendarDays(cursor, -1);
+  }
+  return cursor;
+}
+
+export function subtractWorkingDays(
+  startDate: Date,
+  workingDaysToSubtract: number,
+  workingDays: WeekdayCode[] = DEFAULT_WORKING_DAYS,
+  holidays: string[] = []
+): Date {
+  let cursor = toUtcDate(startDate);
+  if (workingDaysToSubtract <= 0) {
+    return previousWorkingDay(cursor, workingDays, holidays);
+  }
+  let remaining = workingDaysToSubtract;
+  let guard = 0;
+  while (remaining > 0 && guard < 1000) {
+    cursor = addCalendarDays(cursor, -1);
+    if (isWorkingDay(cursor, workingDays, holidays)) {
+      remaining--;
+    }
+    guard++;
+  }
+  return cursor;
+}
+
 export function addWorkingDays(
   startDate: Date,
   workingDaysToAdd: number,
   workingDays: WeekdayCode[] = DEFAULT_WORKING_DAYS,
   holidays: string[] = []
 ): Date {
+  if (workingDaysToAdd < 0) {
+    return subtractWorkingDays(
+      startDate,
+      Math.abs(workingDaysToAdd),
+      workingDays,
+      holidays
+    );
+  }
   let cursor = toUtcDate(startDate);
-  if (workingDaysToAdd <= 0) {
+  if (workingDaysToAdd === 0) {
     return nextWorkingDay(cursor, workingDays, holidays);
   }
   let remaining = workingDaysToAdd;

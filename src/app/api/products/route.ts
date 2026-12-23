@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/database/prisma";
-import { ConflictError, handleApiError } from "@/lib/errors/app-error";
+import { ConflictError, handleApiError, NotFoundError } from "@/lib/errors/app-error";
 import { requireSession } from "@/lib/security/auth";
 import { recordAuditLog } from "@/modules/audit/audit-service";
 
@@ -109,6 +109,28 @@ export async function POST(request: Request) {
     });
     if (existing) {
       throw new ConflictError(`A product with SKU "${data.sku}" already exists.`);
+    }
+
+    const referencedResourceIds = Array.from(
+      new Set(
+        [
+          data.defaultResourceId,
+          ...(data.operations?.map((op) => op.resourceId) ?? []),
+        ].filter((r): r is string => Boolean(r))
+      )
+    );
+    if (referencedResourceIds.length > 0) {
+      const ownedCount = await prisma.productionResource.count({
+        where: {
+          id: { in: referencedResourceIds },
+          companyId: session.companyId,
+        },
+      });
+      if (ownedCount !== referencedResourceIds.length) {
+        throw new NotFoundError(
+          "One or more referenced production resources were not found in your company."
+        );
+      }
     }
 
     const created = await prisma.$transaction(async (tx) => {

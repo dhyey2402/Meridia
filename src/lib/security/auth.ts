@@ -9,8 +9,16 @@ export const SESSION_COOKIE_NAME = "meridia_session";
 const SESSION_TTL_DAYS = 7;
 
 function getSecretKey(): Uint8Array {
-  const secret =
-    process.env.AUTH_SECRET || "meridia-local-dev-secret-change-in-production-32";
+  const configured = process.env.AUTH_SECRET?.trim();
+  if (process.env.NODE_ENV === "production") {
+    if (!configured || configured.length < 32) {
+      throw new Error(
+        "AUTH_SECRET environment variable (minimum 32 characters) must be configured in production."
+      );
+    }
+    return new TextEncoder().encode(configured);
+  }
+  const secret = configured || "meridia-local-dev-secret-change-in-production-32";
   return new TextEncoder().encode(secret);
 }
 

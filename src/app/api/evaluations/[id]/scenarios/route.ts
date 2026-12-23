@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import type { Prisma } from "@prisma/client";
+import Decimal from "decimal.js";
 import { z } from "zod";
 import { prisma } from "@/lib/database/prisma";
 import { handleApiError, NotFoundError } from "@/lib/errors/app-error";
@@ -58,16 +59,16 @@ export async function POST(
           (u) => u.lineItemId === line.id
         );
         if (override) {
-          line.buyerOfferedPrice = override.unitPriceOrder.toFixed(2);
+          line.buyerOfferedPrice = new Decimal(override.unitPriceOrder).toFixed(4);
         }
       }
-    } else if (data.unitPriceMultiplierPct !== undefined) {
-      const factor = 1 + data.unitPriceMultiplierPct / 100;
+    } else if (data.unitPriceMultiplierPct !== undefined && data.unitPriceMultiplierPct !== 0) {
+      const factor = new Decimal(1).plus(new Decimal(data.unitPriceMultiplierPct).div(100));
       for (const line of inputClone.lineItems) {
         if (line.buyerOfferedPrice) {
-          line.buyerOfferedPrice = (
-            Number(line.buyerOfferedPrice) * factor
-          ).toFixed(2);
+          line.buyerOfferedPrice = new Decimal(line.buyerOfferedPrice)
+            .mul(factor)
+            .toFixed(4);
         }
       }
     }
@@ -84,6 +85,26 @@ export async function POST(
       const adv = data.advancePct;
       const bal = Math.max(0, 100 - adv);
       const creditDays = data.creditDays ?? inputClone.paymentTerms.creditDays;
+      const origBal =
+        inputClone.paymentTerms.milestones.find((m) => m.sequence > 1) ??
+        inputClone.paymentTerms.milestones.find((m) => m.triggerEvent !== "ORDER_CONFIRMATION");
+      const defaultTrigger =
+        inputClone.paymentTerms.triggerEvent === "ORDER_CONFIRMATION"
+          ? "CARGO_READY"
+          : inputClone.paymentTerms.triggerEvent;
+      const balTrigger =
+        origBal &&
+        (origBal.expectedDate ||
+          (origBal.triggerEvent !== "SHIPMENT_DATE" &&
+            origBal.triggerEvent !== "BILL_OF_LADING"))
+          ? origBal.triggerEvent
+          : defaultTrigger === "SHIPMENT_DATE" || defaultTrigger === "BILL_OF_LADING"
+          ? origBal?.expectedDate
+            ? defaultTrigger
+            : "CARGO_READY"
+          : defaultTrigger;
+      const balExpectedDate = origBal?.expectedDate ?? null;
+
       inputClone.paymentTerms = {
         structureType: adv >= 100 ? "FULL_ADVANCE" : "PARTIAL_ADVANCE",
         creditDays: bal === 0 ? 0 : creditDays,
@@ -121,12 +142,22 @@ export async function POST(
                   description: `${bal}% Balance (${creditDays > 0 ? `Net ${creditDays}d` : "on Dispatch"})`,
                   percentage: String(bal),
                   fixedAmount: null,
-                  expectedDate: null,
+                  expectedDate: balExpectedDate,
                   daysAfterTrigger: creditDays,
-                  triggerEvent: "SHIPMENT_DATE",
+                  triggerEvent: balTrigger,
                   currency: inputClone.orderCurrency,
                 },
               ],
+      };
+    } else if (data.creditDays !== undefined) {
+      inputClone.paymentTerms = {
+        ...inputClone.paymentTerms,
+        creditDays: data.creditDays,
+        milestones: inputClone.paymentTerms.milestones.map((m) =>
+          m.sequence > 1 || m.triggerEvent !== "ORDER_CONFIRMATION"
+            ? { ...m, daysAfterTrigger: data.creditDays }
+            : m
+        ),
       };
     }
 

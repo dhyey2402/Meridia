@@ -15,7 +15,7 @@ export async function POST(
     const source = await prisma.rFQ.findFirst({
       where: { id, companyId: session.companyId },
       include: {
-        lineItems: true,
+        lineItems: { orderBy: { lineNumber: "asc" } },
         materialRequirements: true,
         freightDetails: { include: { expenses: true } },
         paymentTerms: { include: { milestones: true } },
@@ -74,44 +74,6 @@ export async function POST(
               notes: li.notes,
             })),
           },
-          materialRequirements: {
-            create: source.materialRequirements.map((m) => ({
-              materialName: m.materialName,
-              requiredQuantity: m.requiredQuantity,
-              availableQuantity: m.availableQuantity,
-              unit: m.unit,
-              procurementLeadDays: m.procurementLeadDays,
-              expectedArrivalDate: m.expectedArrivalDate,
-              totalCost: m.totalCost,
-              currency: m.currency,
-              supplierPaymentTerm: m.supplierPaymentTerm,
-              supplierPaymentDate: m.supplierPaymentDate,
-            })),
-          },
-          ...(source.freightDetails
-            ? {
-                freightDetails: {
-                  create: {
-                    responsibility: source.freightDetails.responsibility,
-                    incotermReference: source.freightDetails.incotermReference,
-                    namedLocation: source.freightDetails.namedLocation,
-                    insuranceResponsibility:
-                      source.freightDetails.insuranceResponsibility,
-                    notes: source.freightDetails.notes,
-                    expenses: {
-                      create: source.freightDetails.expenses.map((e) => ({
-                        expenseType: e.expenseType,
-                        costBasis: e.costBasis,
-                        amount: e.amount,
-                        currency: e.currency,
-                        responsibleParty: e.responsibleParty,
-                        paymentDate: e.paymentDate,
-                      })),
-                    },
-                  },
-                },
-              }
-            : {}),
           ...(source.paymentTerms
             ? {
                 paymentTerms: {
@@ -137,7 +99,33 @@ export async function POST(
               }
             : {}),
         },
+        include: { lineItems: { orderBy: { lineNumber: "asc" } } },
       });
+
+      if (source.materialRequirements.length > 0) {
+        const oldLineNumById = new Map(source.lineItems.map((l) => [l.id, l.lineNumber]));
+        const newLineIdByNum = new Map(created.lineItems.map((l) => [l.lineNumber, l.id]));
+        await tx.materialRequirement.createMany({
+          data: source.materialRequirements.map((m) => {
+            const lineNum = m.rfqLineItemId ? oldLineNumById.get(m.rfqLineItemId) : undefined;
+            return {
+              rfqId: created.id,
+              rfqLineItemId: lineNum ? newLineIdByNum.get(lineNum) ?? null : null,
+              coversCostComponentCategory: m.coversCostComponentCategory,
+              materialName: m.materialName,
+              requiredQuantity: m.requiredQuantity,
+              availableQuantity: m.availableQuantity,
+              unit: m.unit,
+              procurementLeadDays: m.procurementLeadDays,
+              expectedArrivalDate: m.expectedArrivalDate,
+              totalCost: m.totalCost,
+              currency: m.currency,
+              supplierPaymentTerm: m.supplierPaymentTerm,
+              supplierPaymentDate: m.supplierPaymentDate,
+            };
+          }),
+        });
+      }
 
       await recordAuditLog({
         companyId: session.companyId,

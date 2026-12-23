@@ -112,6 +112,7 @@ export async function generateEvaluationPdfBuffer(
           Title: `Meridia Evaluation Report - ${data.rfq.rfqNumber} (v${data.evaluation.versionNumber})`,
           Author: data.company.name,
           Subject: "Pre-Order Export Feasibility & Decision Report",
+          CreationDate: data.evaluation.createdAt,
         },
       });
 
@@ -354,7 +355,7 @@ export async function generateEvaluationPdfBuffer(
 
       const kpis: Array<{ label: string; primary: string; sub: string; color?: string }> = [
         {
-          label: "MINIMUM SAFE QUOTE",
+          label: "MINIMUM PRICE FOR TARGET MARGIN",
           primary: formatMoney(p.minimumSafeOrderValueOrder, orderCurrency),
           sub: `${formatMoney(p.minimumSafeOrderValueBase, baseCurrency)} (${baseCurrency})`,
           color: "#0F766E",
@@ -364,7 +365,9 @@ export async function generateEvaluationPdfBuffer(
           primary: p.offeredOrderValueOrder
             ? formatMoney(p.offeredOrderValueOrder, orderCurrency)
             : "Not Provided",
-          sub: `Margin: ${formatPct(p.actualMarginPct)} / ${formatPct(p.targetMarginPct)}`,
+          sub: `Margin: ${formatPct(p.actualMarginPct, 4)} / ${formatPct(p.targetMarginPct)}${
+            p.withinApprovedTolerance ? " (Tolerance)" : ""
+          }`,
           color: data.evaluation.commercialStatus === "PASS" ? "#15803D" : "#B45309",
         },
         {
@@ -443,8 +446,14 @@ export async function generateEvaluationPdfBuffer(
 
       // === SECTION 1: COMMERCIAL & PRICING ===
       drawSectionTitle("1", "Commercial & Pricing Assessment");
+      const effThreshStr = p.effectiveThresholdPct
+        ? formatPct(p.effectiveThresholdPct, 2)
+        : formatPct(p.targetMarginPct, 2);
+      const tolOutcomeText = p.withinApprovedTolerance
+        ? "PASS — Within approved tolerance"
+        : p.marginOutcome ?? data.evaluation.commercialStatus;
       drawKeyValueRows([
-        ["Commercial Gate Status", data.evaluation.commercialStatus],
+        ["Commercial Gate Status", tolOutcomeText, p.withinApprovedTolerance ? "#B45309" : undefined],
         [
           `Total Exporter-Borne Cost (${baseCurrency})`,
           formatMoney(p.totalExporterCostBase, baseCurrency),
@@ -458,7 +467,7 @@ export async function generateEvaluationPdfBuffer(
           formatMoney(p.totalBuyerPaidFreightBase, baseCurrency),
         ],
         [
-          "Minimum Safe Order Quote",
+          "Minimum Price for Target Margin",
           `${formatMoney(p.minimumSafeOrderValueOrder, orderCurrency)} (${formatMoney(
             p.minimumSafeOrderValueBase,
             baseCurrency
@@ -475,8 +484,32 @@ export async function generateEvaluationPdfBuffer(
             : "Not Provided",
         ],
         [
-          "Actual Margin vs Target Margin",
-          `${formatPct(p.actualMarginPct)} vs ${formatPct(p.targetMarginPct)}`,
+          "Actual Margin vs Threshold / Target",
+          `${formatPct(p.actualMarginPct, 4)} vs ${effThreshStr} threshold (target ${formatPct(p.targetMarginPct)})`,
+        ],
+        [
+          "Order Concession vs Target Quote",
+          p.orderConcessionBase !== undefined && p.orderConcessionBase !== null
+            ? `${formatMoney(p.orderConcessionBase, baseCurrency)}${
+                p.policySnapshot?.maxOrderConcessionBase
+                  ? ` (Cap: ${formatMoney(p.policySnapshot.maxOrderConcessionBase, baseCurrency)})`
+                  : " (Uncapped)"
+              }`
+            : "—",
+        ],
+        [
+          "Increase Required for Policy Approval",
+          p.increaseRequiredForApprovalOrder !== undefined &&
+          p.increaseRequiredForApprovalOrder !== null
+            ? formatMoney(p.increaseRequiredForApprovalOrder, orderCurrency)
+            : "—",
+        ],
+        [
+          "Increase to Reach Target Margin",
+          p.increaseToReachTargetOrder !== undefined &&
+          p.increaseToReachTargetOrder !== null
+            ? formatMoney(p.increaseToReachTargetOrder, orderCurrency)
+            : "—",
         ],
       ]);
 

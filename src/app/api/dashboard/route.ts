@@ -1,6 +1,13 @@
 import Decimal from "decimal.js";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/database/prisma";
+import {
+  addCalendarDays,
+  isWorkingDay,
+  toIsoDate,
+  toUtcDate,
+  type WeekdayCode,
+} from "@/lib/dates/calendar";
 import { handleApiError } from "@/lib/errors/app-error";
 import { requireSession } from "@/lib/security/auth";
 
@@ -168,25 +175,67 @@ export async function GET(request: Request) {
       });
     }
 
-    // Confirmed Production Commitments vs Hypothetical RFQ utilization
+    // Confirmed Production Commitments vs Hypothetical RFQ utilization over an actual 30-day working calendar
+    const windowStart = toUtcDate(new Date());
+    const windowDays = 30;
+    const companyHolidays = Array.isArray(settings?.holidays)
+      ? (settings.holidays as string[])
+      : [];
+    const dailyCapMap = new Map<string, Map<string, Decimal>>();
     let totalMonthlyEffectiveCapacityHrs = new Decimal(0);
+
     for (const res of resources) {
-      const dailyNet = new Decimal(res.machineCount)
-        .mul(new Decimal(res.workingHoursPerDay.toString()))
+      const resWorkingDays = Array.isArray(res.workingDays)
+        ? (res.workingDays as WeekdayCode[])
+        : Array.isArray(settings?.workingDays)
+        ? (settings.workingDays as WeekdayCode[])
+        : (["MON", "TUE", "WED", "THU", "FRI", "SAT"] as WeekdayCode[]);
+      const resMaintDates = Array.isArray(res.maintenanceDates)
+        ? (res.maintenanceDates as string[])
+        : [];
+      const combinedNonWorking = Array.from(new Set([...companyHolidays, ...resMaintDates]));
+      const dayMap = new Map<string, Decimal>();
+
+      const perMachineGross = new Decimal(res.workingHoursPerDay.toString())
         .mul(res.shifts)
-        .minus(
-          new Decimal(res.plannedDowntimeHoursPerDay.toString()).mul(res.machineCount)
-        )
+        .minus(new Decimal(res.plannedDowntimeHoursPerDay.toString()))
         .mul(new Decimal(res.efficiencyPct.toString()).div(100));
-      totalMonthlyEffectiveCapacityHrs = totalMonthlyEffectiveCapacityHrs.plus(
-        Decimal.max(new Decimal(0), dailyNet).mul(26)
-      );
+      const dailyNetTotal = Decimal.max(new Decimal(0), perMachineGross).mul(res.machineCount);
+
+      for (let d = 0; d < windowDays; d++) {
+        const dayUtc = addCalendarDays(windowStart, d);
+        if (!isWorkingDay(dayUtc, resWorkingDays, combinedNonWorking)) continue;
+        const iso = toIsoDate(dayUtc);
+        dayMap.set(iso, dailyNetTotal);
+        totalMonthlyEffectiveCapacityHrs = totalMonthlyEffectiveCapacityHrs.plus(dailyNetTotal);
+      }
+      dailyCapMap.set(res.id, dayMap);
     }
 
-    const confirmedCommittedHours = commitments.reduce(
-      (acc, c) => acc.plus(new Decimal(c.committedHoursTotal.toString())),
-      new Decimal(0)
-    );
+    let confirmedCommittedHours = new Decimal(0);
+    for (const c of commitments) {
+      const dayMap = dailyCapMap.get(c.resourceId);
+      if (!dayMap) continue;
+      let remaining = new Decimal(c.committedHoursTotal.toString());
+      const perDayCap = new Decimal(c.committedHoursPerDay.toString());
+      const startUtc = toUtcDate(c.startDate);
+      const endUtc = toUtcDate(c.endDate);
+
+      for (let d = 0; d < windowDays && remaining.gt(0); d++) {
+        const dayUtc = addCalendarDays(windowStart, d);
+        if (dayUtc.getTime() < startUtc.getTime() || dayUtc.getTime() > endUtc.getTime()) {
+          continue;
+        }
+        const iso = toIsoDate(dayUtc);
+        const avail = dayMap.get(iso);
+        if (!avail || avail.lte(0)) continue;
+        const alloc = Decimal.min(avail, perDayCap, remaining);
+        dayMap.set(iso, avail.minus(alloc));
+        remaining = remaining.minus(alloc);
+        confirmedCommittedHours = confirmedCommittedHours.plus(alloc);
+      }
+    }
+
     const confirmedUtilizationPct = totalMonthlyEffectiveCapacityHrs.gt(0)
       ? Decimal.min(
           new Decimal(100),

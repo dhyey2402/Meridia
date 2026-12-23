@@ -60,7 +60,11 @@ export function buildDeterministicExplanation(args: {
 
   if (result.commercialStatus === "FAIL" && result.pricing.minimumSafeOrderValueOrder) {
     negotiationSuggestions.push(
-      `Propose a revised order value of ${formatMoney(result.pricing.minimumSafeOrderValueOrder, ordCur)} (+${formatMoney(result.pricing.requiredIncreaseOrder, ordCur)}) to protect your ${formatPct(result.pricing.targetMarginPct)} target margin.`
+      `Propose a preferred target quote of ${formatMoney(result.pricing.minimumSafeOrderValueOrder, ordCur)} (+${formatMoney(result.pricing.increaseToReachTargetOrder, ordCur)} to reach ${formatPct(result.pricing.targetMarginPct)}; minimum +${formatMoney(result.pricing.increaseRequiredForApprovalOrder, ordCur)} required for policy approval).`
+    );
+  } else if (result.pricing.withinApprovedTolerance) {
+    negotiationSuggestions.push(
+      `Pricing passes within approved tolerance (${formatPct(result.pricing.actualMarginPct, 4)} vs ${formatPct(result.pricing.targetMarginPct)} target; concession ${formatMoney(result.pricing.orderConcessionBase, baseCur)}).`
     );
   }
   if (result.deadlineStatus === "FAIL" && result.schedule.feasibleCargoReadyDate) {
@@ -148,6 +152,12 @@ export async function generateEvaluationExplanation(args: {
         minimumSafeOrderValueOrder: args.result.pricing.minimumSafeOrderValueOrder,
         actualMarginPct: args.result.pricing.actualMarginPct,
         targetMarginPct: args.result.pricing.targetMarginPct,
+        effectiveThresholdPct: args.result.pricing.effectiveThresholdPct,
+        withinApprovedTolerance: args.result.pricing.withinApprovedTolerance,
+        orderConcessionBase: args.result.pricing.orderConcessionBase,
+        increaseRequiredForApprovalOrder:
+          args.result.pricing.increaseRequiredForApprovalOrder,
+        increaseToReachTargetOrder: args.result.pricing.increaseToReachTargetOrder,
       },
       schedule: {
         requestedCargoReadyDate: args.result.schedule.requestedCargoReadyDate,
@@ -194,11 +204,18 @@ export async function generateEvaluationExplanation(args: {
       return deterministic;
     }
 
-    // Consistency guard: ensure LLM does not recommend ACCEPT when deterministic decision is not ACCEPT
-    const summaryLower = validated.data.executiveSummary.toLowerCase();
+    // Consistency guard: ensure LLM does not contradict deterministic decision
+    const combinedText = `${validated.data.executiveSummary} ${validated.data.decisionExplanation}`.toLowerCase();
+    const otherDecisions = (["ACCEPT", "REPRICE", "CHANGE_DATE", "CHANGE_TERMS", "NEED_INPUT"] as const)
+      .filter((d) => d !== args.result.primaryDecision)
+      .map((d) => d.toLowerCase());
     if (
-      args.result.primaryDecision !== "ACCEPT" &&
-      summaryLower.includes("recommend accepting as-is")
+      (args.result.primaryDecision !== "ACCEPT" &&
+        (combinedText.includes("recommend accepting as-is") ||
+          combinedText.includes("accept the order as offered"))) ||
+      otherDecisions.some((other) =>
+        validated.data.executiveSummary.toLowerCase().includes(`decision: ${other}`)
+      )
     ) {
       return deterministic;
     }

@@ -118,6 +118,28 @@ export async function PATCH(
     });
     if (!existing) throw new NotFoundError("Product not found.");
 
+    const referencedResourceIds = Array.from(
+      new Set(
+        [
+          data.defaultResourceId,
+          ...(data.operations?.map((op) => op.resourceId) ?? []),
+        ].filter((r): r is string => Boolean(r))
+      )
+    );
+    if (referencedResourceIds.length > 0) {
+      const ownedCount = await prisma.productionResource.count({
+        where: {
+          id: { in: referencedResourceIds },
+          companyId: session.companyId,
+        },
+      });
+      if (ownedCount !== referencedResourceIds.length) {
+        throw new NotFoundError(
+          "One or more referenced production resources were not found in your company."
+        );
+      }
+    }
+
     const updated = await prisma.$transaction(async (tx) => {
       if (data.operations) {
         await tx.productOperation.deleteMany({ where: { productId: id } });

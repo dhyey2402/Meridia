@@ -1,14 +1,18 @@
 import Decimal from "decimal.js";
 import type { CurrencyCode } from "@/lib/currency/decimal";
-import { diffCalendarDays, toUtcDate } from "@/lib/dates/calendar";
+import { diffCalendarDays, toIsoDate, toUtcDate } from "@/lib/dates/calendar";
 import type {
+  AppliedRateSnapshot,
   CostComponentInput,
   CostSelectionMethod,
   ExchangeRateRecord,
   HistoricalCostRecordInput,
   RfqLineItemInput,
 } from "@/modules/decisions/types";
-import { convertMoney } from "@/modules/pricing/currency-engine";
+import {
+  convertMoney,
+  toAppliedRateSnapshot,
+} from "@/modules/pricing/currency-engine";
 
 export interface ResolvedManufacturingCost {
   status: "PASS" | "MISSING";
@@ -21,17 +25,13 @@ export interface ResolvedManufacturingCost {
   isStale: boolean;
   stalenessNote?: string;
   missingReason?: string;
+  warnings: string[];
   componentBreakdownBase: Array<{
     category: string;
     amountBase: Decimal;
     isCashOutflow: boolean;
   }>;
-  appliedRates: Array<{
-    pair: string;
-    rate: string;
-    effectiveDate: string;
-    isInverse: boolean;
-  }>;
+  appliedRates: AppliedRateSnapshot[];
 }
 
 function convertComponents(
@@ -48,7 +48,7 @@ function convertComponents(
   perOrderBatchTotal: Decimal;
   perOrderCashBatchTotal: Decimal;
   breakdown: Array<{ category: string; amountBase: Decimal; isCashOutflow: boolean }>;
-  appliedRates: Array<{ pair: string; rate: string; effectiveDate: string; isInverse: boolean }>;
+  appliedRates: AppliedRateSnapshot[];
   missingFx?: string;
 } {
   let perUnitTotal = new Decimal(0);
@@ -56,16 +56,10 @@ function convertComponents(
   let perOrderBatchTotal = new Decimal(0);
   let perOrderCashBatchTotal = new Decimal(0);
   const breakdownMap = new Map<string, { amount: Decimal; isCashOutflow: boolean }>();
-  const appliedRates: Array<{
-    pair: string;
-    rate: string;
-    effectiveDate: string;
-    isInverse: boolean;
-  }> = [];
+  const appliedRates: AppliedRateSnapshot[] = [];
 
-  const batchCount = typicalBatchSize > 0
-    ? orderQty.div(typicalBatchSize).ceil()
-    : new Decimal(1);
+  const batchCount =
+    typicalBatchSize > 0 ? orderQty.div(typicalBatchSize).ceil() : new Decimal(1);
 
   for (const comp of components) {
     const raw = new Decimal(comp.amount);
@@ -88,16 +82,12 @@ function convertComponents(
         perOrderCashBatchTotal: new Decimal(0),
         breakdown: [],
         appliedRates,
-        missingFx: `Missing exchange rate for ${lookup.pair}`,
+        missingFx: `Missing exchange rate for ${lookup.pair} effective on or before ${refDate}`,
       };
     }
-    if (comp.currency !== baseCurrency && lookup.rate && lookup.effectiveDate) {
-      appliedRates.push({
-        pair: lookup.pair,
-        rate: lookup.rate.toFixed(6),
-        effectiveDate: lookup.effectiveDate,
-        isInverse: lookup.isInverse,
-      });
+    if (comp.currency !== baseCurrency) {
+      const snap = toAppliedRateSnapshot(lookup);
+      if (snap) appliedRates.push(snap);
     }
 
     let orderLineContribution = new Decimal(0);
@@ -146,7 +136,8 @@ function convertComponents(
 }
 
 /**
- * Resolves unit manufacturing cost from historical records, product defaults, or manual override.
+ * Resolves unit manufacturing cost effective as of `refDate`.
+ * Prohibits future historical cost records (effectiveDate > refDate).
  * Never silently assumes missing costs are zero.
  */
 export function resolveLineManufacturingCost(
@@ -162,12 +153,9 @@ export function resolveLineManufacturingCost(
     throw new Error(`Invalid order quantity for ${line.productName}`);
   }
 
-  const appliedRates: Array<{
-    pair: string;
-    rate: string;
-    effectiveDate: string;
-    isInverse: boolean;
-  }> = [];
+  const refIso = toIsoDate(refDate);
+  const appliedRates: AppliedRateSnapshot[] = [];
+  const warnings: string[] = [];
 
   // 1. Manual override
   if (line.costSelectionMethod === "MANUAL") {
@@ -186,6 +174,7 @@ export function resolveLineManufacturingCost(
         perOrderCashBatchCostBase: new Decimal(0),
         isStale: false,
         missingReason: `Manual cost method selected for ${line.productName}, but no manual unit cost was entered.`,
+        warnings,
         componentBreakdownBase: [],
         appliedRates,
       };
@@ -203,6 +192,7 @@ export function resolveLineManufacturingCost(
       perOrderBatchCostBase: new Decimal(0),
       perOrderCashBatchCostBase: new Decimal(0),
       isStale: false,
+      warnings,
       componentBreakdownBase: [
         {
           category: "MANUAL_OVERRIDE",
@@ -214,12 +204,23 @@ export function resolveLineManufacturingCost(
     };
   }
 
-  const sortedRecords = [...line.historicalRecords].sort((a, b) =>
-    b.effectiveDate.localeCompare(a.effectiveDate)
+  // Filter out future cost records (effectiveDate > refIso)
+  const effectiveRecords = line.historicalRecords.filter(
+    (r) => toIsoDate(r.effectiveDate) <= refIso
+  );
+  const futureCount = line.historicalRecords.length - effectiveRecords.length;
+  if (futureCount > 0) {
+    warnings.push(
+      `${line.productName}: Ignored ${futureCount} historical cost record(s) dated after evaluation date ${refIso}.`
+    );
+  }
+
+  const sortedRecords = [...effectiveRecords].sort((a, b) =>
+    toIsoDate(b.effectiveDate).localeCompare(toIsoDate(a.effectiveDate))
   );
 
-  // 2. If no historical records exist, fall back ONLY if explicit default components > 0 exist; otherwise MISSING
-  if (sortedRecords.length === 0) {
+  // 2. Fallback ONLY to product default components if no valid historical records exist (except SELECTED_RECORD)
+  if (sortedRecords.length === 0 && line.costSelectionMethod !== "SELECTED_RECORD") {
     if (line.defaultComponents.length > 0) {
       const res = convertComponents(
         line.defaultComponents,
@@ -227,7 +228,7 @@ export function resolveLineManufacturingCost(
         line.typicalBatchSize,
         baseCurrency,
         rates,
-        refDate,
+        refIso,
         fxStalenessDays
       );
       if (res.missingFx || res.perUnitTotal === null) {
@@ -241,6 +242,7 @@ export function resolveLineManufacturingCost(
           perOrderCashBatchCostBase: new Decimal(0),
           isStale: false,
           missingReason: res.missingFx ?? `Missing FX rate for ${line.productName}`,
+          warnings,
           componentBreakdownBase: [],
           appliedRates: res.appliedRates,
         };
@@ -254,7 +256,8 @@ export function resolveLineManufacturingCost(
         perOrderBatchCostBase: res.perOrderBatchTotal,
         perOrderCashBatchCostBase: res.perOrderCashBatchTotal,
         isStale: false,
-        stalenessNote: "Using product default cost components (no batch history recorded yet).",
+        stalenessNote: "Using product default cost components (no valid batch history recorded as of evaluation date).",
+        warnings,
         componentBreakdownBase: res.breakdown,
         appliedRates: res.appliedRates,
       };
@@ -269,7 +272,8 @@ export function resolveLineManufacturingCost(
       perOrderBatchCostBase: new Decimal(0),
       perOrderCashBatchCostBase: new Decimal(0),
       isStale: false,
-      missingReason: `No historical cost records or default cost breakdown found for ${line.productName} (${line.productSku}).`,
+      missingReason: `No valid historical cost records (on or before ${refIso}) or default cost breakdown found for ${line.productName} (${line.productSku}).`,
+      warnings,
       componentBreakdownBase: [],
       appliedRates,
     };
@@ -279,6 +283,9 @@ export function resolveLineManufacturingCost(
   if (line.costSelectionMethod === "SELECTED_RECORD") {
     const match = sortedRecords.find((r) => r.id === line.selectedCostHistoryId);
     if (!match) {
+      const isFuture = line.historicalRecords.some(
+        (r) => r.id === line.selectedCostHistoryId && toIsoDate(r.effectiveDate) > refIso
+      );
       return {
         status: "MISSING",
         methodUsed: "SELECTED_RECORD",
@@ -288,7 +295,10 @@ export function resolveLineManufacturingCost(
         perOrderBatchCostBase: new Decimal(0),
         perOrderCashBatchCostBase: new Decimal(0),
         isStale: false,
-        missingReason: `Selected historical cost record was not found for ${line.productName}.`,
+        missingReason: isFuture
+          ? `Selected historical cost record for ${line.productName} is effective in the future relative to ${refIso}.`
+          : `Selected historical cost record was not found for ${line.productName}.`,
+        warnings,
         componentBreakdownBase: [],
         appliedRates,
       };
@@ -302,12 +312,14 @@ export function resolveLineManufacturingCost(
     selectedRecords = sortedRecords.slice(0, 5);
   }
 
-  const refUtc = toUtcDate(refDate);
+  const refUtc = toUtcDate(refIso);
   const newestRec = selectedRecords[0]!;
-  const ageDays = Math.abs(diffCalendarDays(refUtc, toUtcDate(newestRec.effectiveDate)));
+  const ageDays = Math.max(
+    0,
+    diffCalendarDays(refUtc, toUtcDate(toIsoDate(newestRec.effectiveDate)))
+  );
   const isStale = ageDays > costStalenessDays;
 
-  // Convert each selected record to base currency
   let sumUnitCost = new Decimal(0);
   let sumWeightedCost = new Decimal(0);
   let sumBatchQty = new Decimal(0);
@@ -322,7 +334,7 @@ export function resolveLineManufacturingCost(
       rec.currency,
       baseCurrency,
       rates,
-      refDate,
+      refIso,
       fxStalenessDays
     );
     if (!converted) {
@@ -335,18 +347,20 @@ export function resolveLineManufacturingCost(
         perOrderBatchCostBase: new Decimal(0),
         perOrderCashBatchCostBase: new Decimal(0),
         isStale,
-        missingReason: `Missing FX rate ${lookup.pair} for historical cost record dated ${rec.effectiveDate}.`,
+        missingReason: `Missing FX rate ${lookup.pair} (effective <= ${refIso}) for historical cost record dated ${rec.effectiveDate}.`,
+        warnings,
         componentBreakdownBase: [],
         appliedRates,
       };
     }
-    if (rec.currency !== baseCurrency && lookup.rate && lookup.effectiveDate) {
-      appliedRates.push({
-        pair: lookup.pair,
-        rate: lookup.rate.toFixed(6),
-        effectiveDate: lookup.effectiveDate,
-        isInverse: lookup.isInverse,
-      });
+    if (rec.currency !== baseCurrency) {
+      const snap = toAppliedRateSnapshot(lookup);
+      if (snap) appliedRates.push(snap);
+      if (lookup.isStale) {
+        warnings.push(
+          `${line.productName}: FX rate ${lookup.pair} (${lookup.effectiveDate}) used for historical cost is ${lookup.ageDays} days old.`
+        );
+      }
     }
     sumUnitCost = sumUnitCost.plus(converted);
     const qty = new Decimal(Math.max(1, rec.batchQuantity));
@@ -359,7 +373,6 @@ export function resolveLineManufacturingCost(
       ? sumWeightedCost.div(sumBatchQty)
       : sumUnitCost.div(selectedRecords.length);
 
-  // Derive component breakdown & cash vs non-cash proportion from newest record's components (or default components)
   const componentSource =
     newestRec.components.length > 0 ? newestRec.components : line.defaultComponents;
 
@@ -379,9 +392,10 @@ export function resolveLineManufacturingCost(
       line.typicalBatchSize,
       baseCurrency,
       rates,
-      refDate,
+      refIso,
       fxStalenessDays
     );
+    appliedRates.push(...compRes.appliedRates);
     if (!compRes.missingFx && compRes.breakdown.length > 0) {
       const totalCompOrder = compRes.breakdown.reduce(
         (acc, b) => acc.plus(b.amountBase),
@@ -392,7 +406,6 @@ export function resolveLineManufacturingCost(
         .reduce((acc, b) => acc.plus(b.amountBase), new Decimal(0));
       if (totalCompOrder.gt(0)) {
         cashRatio = totalCashOrder.div(totalCompOrder);
-        // Scale component breakdown proportionally to match authoritative unitCostBase * orderQty
         const targetTotal = unitCostBase.mul(orderQty);
         const scale = targetTotal.div(totalCompOrder);
         breakdown = compRes.breakdown.map((b) => ({
@@ -414,8 +427,9 @@ export function resolveLineManufacturingCost(
     perOrderCashBatchCostBase: new Decimal(0),
     isStale,
     stalenessNote: isStale
-      ? `Latest historical cost record is ${ageDays} days old (threshold: ${costStalenessDays} days).`
+      ? `Latest valid historical cost record (${newestRec.effectiveDate}) is ${ageDays} days old (threshold: ${costStalenessDays} days).`
       : undefined,
+    warnings,
     componentBreakdownBase: breakdown,
     appliedRates,
   };

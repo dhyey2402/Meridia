@@ -233,6 +233,8 @@ model CompanySettings {
   companyId                    String                @unique
   defaultTargetMargin          Decimal               @default(0.2000) @db.Decimal(6, 4)
   minAcceptableMargin          Decimal               @default(0.1200) @db.Decimal(6, 4)
+  marginTolerance              Decimal               @default(0.0000) @db.Decimal(7, 4)
+  maxOrderConcessionBase       Decimal?              @db.Decimal(16, 2)
   availableWorkingCapital      Decimal               @default(1500000.00) @db.Decimal(16, 2)
   committedWorkingCapital      Decimal               @default(0.00) @db.Decimal(16, 2)
   defaultEfficiencyPct         Decimal               @default(85.00) @db.Decimal(5, 2)
@@ -472,10 +474,11 @@ model RFQLineItem {
 }
 
 model MaterialRequirement {
-  id                  String              @id @default(cuid())
-  rfqId               String
-  rfqLineItemId       String?
-  materialName        String
+  id                          String              @id @default(cuid())
+  rfqId                       String
+  rfqLineItemId               String?
+  coversCostComponentCategory CostCategory?
+  materialName                String
   requiredQuantity    Decimal             @db.Decimal(14, 3)
   availableQuantity   Decimal             @default(0.000) @db.Decimal(14, 3)
   unit                String              @default("KG")
@@ -494,13 +497,14 @@ model MaterialRequirement {
 }
 
 model FreightDetails {
-  id                      String                @id @default(cuid())
-  rfqId                   String                @unique
-  responsibility          FreightResponsibility @default(BUYER_PAID)
-  incotermReference       String?
-  namedLocation           String?
-  insuranceResponsibility ResponsibleParty      @default(BUYER)
-  notes                   String?
+  id                         String                @id @default(cuid())
+  rfqId                      String                @unique
+  responsibility             FreightResponsibility @default(BUYER_PAID)
+  incotermReference          String?
+  namedLocation              String?
+  insuranceResponsibility    ResponsibleParty      @default(BUYER)
+  confirmedZeroExporterFreight Boolean             @default(false)
+  notes                      String?
   updatedAt               DateTime              @updatedAt
 
   rfq      RFQ              @relation(fields: [rfqId], references: [id], onDelete: Cascade)
@@ -558,6 +562,7 @@ model Evaluation {
   companyId                 String
   rfqId                     String
   versionNumber             Int
+  idempotencyKey            String?
   isLatest                  Boolean          @default(true)
   primaryDecision           DecisionType
   dataCompletenessStatus    AssessmentStatus
@@ -595,6 +600,7 @@ model Evaluation {
   scenarios      Scenario[]
 
   @@unique([rfqId, versionNumber])
+  @@unique([rfqId, idempotencyKey])
   @@index([companyId, isLatest, primaryDecision])
   @@index([companyId, createdAt])
 }
@@ -602,6 +608,9 @@ model Evaluation {
 model EvaluationSnapshot {
   id                        String   @id @default(cuid())
   evaluationId              String   @unique
+  companySnapshotJson       Json?
+  rfqMetadataSnapshotJson   Json?
+  scenariosSnapshotJson     Json?
   inputSnapshotJson         Json
   rulesSnapshotJson         Json
   exchangeRatesSnapshotJson Json

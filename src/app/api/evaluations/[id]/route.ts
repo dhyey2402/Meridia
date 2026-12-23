@@ -41,6 +41,66 @@ export async function GET(
 
     if (!evaluation) throw new NotFoundError("Evaluation not found.");
 
+    const snapInput = (evaluation.snapshot?.inputSnapshotJson ?? null) as {
+      rfqNumber?: string;
+      buyerName?: string;
+      buyerCountry?: string;
+      rfqDate?: string;
+      orderCurrency?: string;
+      requestedCargoReadyDate?: string;
+      freight?: { incotermReference?: string | null };
+    } | null;
+
+    const snapMeta = (evaluation.snapshot?.rfqMetadataSnapshotJson ?? null) as {
+      rfqNumber?: string;
+      buyerName?: string;
+      buyerCountry?: string;
+      buyerReference?: string | null;
+      rfqDate?: string;
+      destinationPort?: string | null;
+      orderCurrency?: string;
+      requestedCargoReadyDate?: string;
+      incoterm?: string | null;
+    } | null;
+
+    const companySnapshot = (evaluation.snapshot?.companySnapshotJson ?? null) as {
+      name: string;
+      registeredName: string;
+      city: string;
+      state: string;
+      country: string;
+      gstin: string | null;
+      iec: string | null;
+      email: string;
+      phone: string;
+      baseCurrency: string;
+    } | null;
+
+    const immutableRfq = {
+      ...evaluation.rfq,
+      rfqNumber: snapMeta?.rfqNumber ?? snapInput?.rfqNumber ?? evaluation.rfq.rfqNumber,
+      buyerName:
+        snapMeta?.buyerName ?? snapInput?.buyerName ?? "Legacy snapshot — buyer unavailable",
+      buyerCountry:
+        snapMeta?.buyerCountry ?? snapInput?.buyerCountry ?? "Not captured in legacy snapshot",
+      buyerReference:
+        snapMeta ? snapMeta.buyerReference : "Not captured in legacy snapshot",
+      rfqDate:
+        snapMeta?.rfqDate ?? snapInput?.rfqDate ?? evaluation.rfq.rfqDate,
+      destinationPort:
+        snapMeta ? snapMeta.destinationPort : "Not captured in legacy snapshot",
+      orderCurrency:
+        snapMeta?.orderCurrency ?? snapInput?.orderCurrency ?? evaluation.rfq.orderCurrency,
+      requestedCargoReadyDate:
+        snapMeta?.requestedCargoReadyDate ??
+        snapInput?.requestedCargoReadyDate ??
+        evaluation.rfq.requestedCargoReadyDate,
+      incoterm:
+        snapMeta
+          ? snapMeta.incoterm
+          : snapInput?.freight?.incotermReference ?? "Not captured in legacy snapshot",
+    };
+
     const versionHistory = await prisma.evaluation.findMany({
       where: { rfqId: evaluation.rfqId, companyId: session.companyId },
       orderBy: { versionNumber: "desc" },
@@ -61,7 +121,11 @@ export async function GET(
     });
 
     return NextResponse.json({
-      evaluation,
+      evaluation: {
+        ...evaluation,
+        rfq: immutableRfq,
+        companySnapshot,
+      },
       versionHistory,
       aiConfig: getAiConfigurationStatus(),
     });

@@ -38,6 +38,8 @@ export default function SettingsPage() {
   const [rulesForm, setRulesForm] = useState({
     defaultTargetMarginPct: "20",
     minAcceptableMarginPct: "12",
+    marginTolerancePctPts: "0",
+    maxOrderConcessionBase: "",
     availableWorkingCapital: "1500000",
     committedWorkingCapital: "0",
     defaultEfficiencyPct: "85",
@@ -91,6 +93,11 @@ export default function SettingsPage() {
       setRulesForm({
         defaultTargetMarginPct: String(Number(s.defaultTargetMargin) * 100),
         minAcceptableMarginPct: String(Number(s.minAcceptableMargin) * 100),
+        marginTolerancePctPts: String(Number(s.marginTolerance ?? 0) * 100),
+        maxOrderConcessionBase:
+          s.maxOrderConcessionBase !== null && s.maxOrderConcessionBase !== undefined
+            ? String(s.maxOrderConcessionBase)
+            : "",
         availableWorkingCapital: String(s.availableWorkingCapital),
         committedWorkingCapital: String(s.committedWorkingCapital),
         defaultEfficiencyPct: String(s.defaultEfficiencyPct),
@@ -127,6 +134,11 @@ export default function SettingsPage() {
           settings: {
             defaultTargetMargin: Number(rulesForm.defaultTargetMarginPct) / 100,
             minAcceptableMargin: Number(rulesForm.minAcceptableMarginPct) / 100,
+            marginTolerance: Number(rulesForm.marginTolerancePctPts || 0) / 100,
+            maxOrderConcessionBase:
+              rulesForm.maxOrderConcessionBase.trim() === ""
+                ? null
+                : Number(rulesForm.maxOrderConcessionBase),
             availableWorkingCapital: Number(rulesForm.availableWorkingCapital),
             committedWorkingCapital: Number(rulesForm.committedWorkingCapital),
             defaultEfficiencyPct: Number(rulesForm.defaultEfficiencyPct),
@@ -348,29 +360,124 @@ export default function SettingsPage() {
         <CardHeader>
           <CardTitle>Configurable Evaluation Assumptions & Thresholds</CardTitle>
         </CardHeader>
-        <CardContent className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-          <div className="space-y-1">
-            <Label>Default Target Margin (%)</Label>
-            <Input
-              type="number"
-              step="0.5"
-              value={rulesForm.defaultTargetMarginPct}
-              onChange={(e) =>
-                setRulesForm({ ...rulesForm, defaultTargetMarginPct: e.target.value })
-              }
-            />
+        <CardContent className="space-y-4 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="space-y-1">
+              <Label>Default Target Margin (%)</Label>
+              <Input
+                type="number"
+                step="0.1"
+                min="0"
+                max="99.99"
+                value={rulesForm.defaultTargetMarginPct}
+                onChange={(e) =>
+                  setRulesForm({ ...rulesForm, defaultTargetMarginPct: e.target.value })
+                }
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>Min Acceptable Floor Margin (%)</Label>
+              <Input
+                type="number"
+                step="0.1"
+                min="0"
+                max="99.99"
+                value={rulesForm.minAcceptableMarginPct}
+                onChange={(e) =>
+                  setRulesForm({ ...rulesForm, minAcceptableMarginPct: e.target.value })
+                }
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>Margin Tolerance (percentage points)</Label>
+              <Input
+                type="number"
+                step="0.05"
+                min="0"
+                max="100"
+                value={rulesForm.marginTolerancePctPts}
+                onChange={(e) =>
+                  setRulesForm({ ...rulesForm, marginTolerancePctPts: e.target.value })
+                }
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>Max Concession Cap ({companyForm.baseCurrency}, blank = uncapped)</Label>
+              <Input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="Uncapped"
+                value={rulesForm.maxOrderConcessionBase}
+                onChange={(e) =>
+                  setRulesForm({ ...rulesForm, maxOrderConcessionBase: e.target.value })
+                }
+              />
+            </div>
           </div>
-          <div className="space-y-1">
-            <Label>Min Acceptable Margin (%)</Label>
-            <Input
-              type="number"
-              step="0.5"
-              value={rulesForm.minAcceptableMarginPct}
-              onChange={(e) =>
-                setRulesForm({ ...rulesForm, minAcceptableMarginPct: e.target.value })
-              }
-            />
-          </div>
+
+          {(() => {
+            const targetPct = Number(rulesForm.defaultTargetMarginPct || 0);
+            const floorPct = Number(rulesForm.minAcceptableMarginPct || 0);
+            const tolPts = Number(rulesForm.marginTolerancePctPts || 0);
+            const capVal =
+              rulesForm.maxOrderConcessionBase.trim() === ""
+                ? null
+                : Number(rulesForm.maxOrderConcessionBase);
+            const policyInvalid =
+              floorPct < 0 ||
+              floorPct > targetPct ||
+              targetPct >= 100 ||
+              tolPts < 0 ||
+              tolPts > 100 ||
+              (capVal !== null && capVal < 0);
+            const effectiveThresholdPct = Math.max(floorPct, targetPct - tolPts);
+            const sampleCost = 90;
+            const strictQuote =
+              targetPct < 100 ? Math.ceil((sampleCost / (1 - targetPct / 100)) * 100) / 100 : 0;
+            const toleratedMinQuote =
+              effectiveThresholdPct < 100
+                ? Math.ceil((sampleCost / (1 - effectiveThresholdPct / 100)) * 100) / 100
+                : 0;
+            return (
+              <div
+                className={`rounded-md border px-3 py-2.5 text-xs ${
+                  policyInvalid
+                    ? "border-rose-300 bg-rose-50 text-rose-800"
+                    : "border-slate-200 bg-slate-50 text-slate-700"
+                }`}
+              >
+                {policyInvalid ? (
+                  <span className="font-medium">
+                    Invalid policy: require 0% ≤ Floor ≤ Target &lt; 100%, 0 ≤ Tolerance ≤ 100
+                    pp, and non-negative concession cap.
+                  </span>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong>Live Approval Threshold:</strong> max({floorPct.toFixed(2)}% floor,{" "}
+                      {targetPct.toFixed(2)}% target − {tolPts.toFixed(2)} pp tolerance) ={" "}
+                      <strong className="text-slate-900">
+                        {effectiveThresholdPct.toFixed(2)}%
+                      </strong>
+                      {tolPts === 0 || capVal === 0 ? " (No below-target concession allowed)" : ""}
+                    </span>
+                    <span className="tabular-nums text-slate-600">
+                      Example on ₹90 unit cost: target quote{" "}
+                      <strong>{companyForm.baseCurrency} {strictQuote.toFixed(2)}</strong>
+                      {effectiveThresholdPct < targetPct
+                        ? ` · tolerated down to ${companyForm.baseCurrency} ${toleratedMinQuote.toFixed(2)}${
+                            capVal !== null ? ` (order cap ${companyForm.baseCurrency} ${capVal.toFixed(2)})` : ""
+                          }`
+                        : ""}
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="space-y-1">
             <Label>Available Working Capital ({companyForm.baseCurrency})</Label>
             <Input
@@ -466,6 +573,7 @@ export default function SettingsPage() {
               }
               placeholder="2026-01-26, 2026-08-15, 2026-10-02"
             />
+          </div>
           </div>
         </CardContent>
       </Card>

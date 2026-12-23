@@ -4,6 +4,7 @@ import { ConflictError, handleApiError, NotFoundError } from "@/lib/errors/app-e
 import { requireSession } from "@/lib/security/auth";
 import { recordAuditLog } from "@/modules/audit/audit-service";
 import { RfqUpsertSchema } from "@/lib/validation/rfq-schema";
+import { assertRfqOwnershipAndPolicy } from "@/modules/rfqs/rfq-ownership";
 
 export async function GET(
   _request: Request,
@@ -95,6 +96,7 @@ export async function PATCH(
 
     const existing = await prisma.rFQ.findFirst({
       where: { id, companyId: session.companyId },
+      include: { lineItems: { orderBy: { lineNumber: "asc" } } },
     });
     if (!existing) throw new NotFoundError("RFQ not found.");
 
@@ -107,9 +109,14 @@ export async function PATCH(
       );
     }
 
+    await assertRfqOwnershipAndPolicy(session.companyId, data);
+
+    const oldLineIdToIndex = new Map<string, number>();
+    existing.lineItems.forEach((li, idx) => oldLineIdToIndex.set(li.id, idx));
+
     const updated = await prisma.$transaction(async (tx) => {
-      await tx.rFQLineItem.deleteMany({ where: { rfqId: id } });
       await tx.materialRequirement.deleteMany({ where: { rfqId: id } });
+      await tx.rFQLineItem.deleteMany({ where: { rfqId: id } });
       await tx.freightDetails.deleteMany({ where: { rfqId: id } });
       await tx.paymentTerms.deleteMany({ where: { rfqId: id } });
 
@@ -174,33 +181,13 @@ export async function PATCH(
               notes: li.notes || null,
             })),
           },
-          materialRequirements: {
-            create: data.materials.map((m) => ({
-              materialName: m.materialName,
-              requiredQuantity: m.requiredQuantity.toFixed(3),
-              availableQuantity: m.availableQuantity.toFixed(3),
-              unit: m.unit,
-              procurementLeadDays: m.procurementLeadDays,
-              expectedArrivalDate: m.expectedArrivalDate
-                ? new Date(`${m.expectedArrivalDate}T00:00:00.000Z`)
-                : null,
-              totalCost:
-                m.totalCost !== null && m.totalCost !== undefined
-                  ? m.totalCost.toFixed(2)
-                  : null,
-              currency: m.currency,
-              supplierPaymentTerm: m.supplierPaymentTerm,
-              supplierPaymentDate: m.supplierPaymentDate
-                ? new Date(`${m.supplierPaymentDate}T00:00:00.000Z`)
-                : null,
-            })),
-          },
           freightDetails: {
             create: {
               responsibility: data.freight.responsibility,
               incotermReference: data.freight.incotermReference || null,
               namedLocation: data.freight.namedLocation || null,
               insuranceResponsibility: data.freight.insuranceResponsibility,
+              confirmedZeroExporterFreight: data.freight.confirmedZeroExporterFreight,
               notes: data.freight.notes || null,
               expenses: {
                 create: data.freight.expenses.map((e) => ({
@@ -245,7 +232,53 @@ export async function PATCH(
             },
           },
         },
+        include: {
+          lineItems: { orderBy: { lineNumber: "asc" } },
+        },
       });
+
+      if (data.materials.length > 0) {
+        await tx.materialRequirement.createMany({
+          data: data.materials.map((m) => {
+            const idxFromId =
+              m.rfqLineItemId !== null && m.rfqLineItemId !== undefined
+                ? oldLineIdToIndex.get(m.rfqLineItemId)
+                : undefined;
+            const resolvedIndex =
+              m.rfqLineIndex !== null && m.rfqLineIndex !== undefined
+                ? m.rfqLineIndex
+                : idxFromId;
+            const linkedLine =
+              resolvedIndex !== undefined && rfq.lineItems[resolvedIndex]
+                ? rfq.lineItems[resolvedIndex]!.id
+                : null;
+            return {
+              rfqId: id,
+              rfqLineItemId: linkedLine,
+              coversCostComponentCategory:
+                m.coversCostComponentCategory ??
+                (linkedLine ? "RAW_MATERIAL" : null),
+              materialName: m.materialName,
+              requiredQuantity: m.requiredQuantity.toFixed(3),
+              availableQuantity: m.availableQuantity.toFixed(3),
+              unit: m.unit,
+              procurementLeadDays: m.procurementLeadDays,
+              expectedArrivalDate: m.expectedArrivalDate
+                ? new Date(`${m.expectedArrivalDate}T00:00:00.000Z`)
+                : null,
+              totalCost:
+                m.totalCost !== null && m.totalCost !== undefined
+                  ? m.totalCost.toFixed(2)
+                  : null,
+              currency: m.currency,
+              supplierPaymentTerm: m.supplierPaymentTerm,
+              supplierPaymentDate: m.supplierPaymentDate
+                ? new Date(`${m.supplierPaymentDate}T00:00:00.000Z`)
+                : null,
+            };
+          }),
+        });
+      }
 
       await recordAuditLog({
         companyId: session.companyId,

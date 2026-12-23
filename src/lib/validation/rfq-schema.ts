@@ -45,6 +45,24 @@ export const RfqUpsertSchema = z.object({
   materials: z
     .array(
       z.object({
+        rfqLineIndex: z.coerce.number().int().min(0).nullable().optional(),
+        rfqLineItemId: z.string().nullable().optional(),
+        coversCostComponentCategory: z
+          .enum([
+            "RAW_MATERIAL",
+            "DIRECT_LABOUR",
+            "MACHINE_OPERATION",
+            "ELECTRICITY",
+            "CONSUMABLES",
+            "SUBCONTRACTING",
+            "QUALITY_ASSURANCE",
+            "PACKAGING",
+            "OVERHEAD",
+            "SCRAP_ALLOWANCE",
+            "OTHER",
+          ])
+          .nullable()
+          .optional(),
         materialName: z.string().trim().min(1).max(150),
         requiredQuantity: z.coerce.number().min(0),
         availableQuantity: z.coerce.number().min(0).default(0),
@@ -73,6 +91,7 @@ export const RfqUpsertSchema = z.object({
     incotermReference: z.string().trim().max(20).nullable().optional(),
     namedLocation: z.string().trim().max(120).nullable().optional(),
     insuranceResponsibility: z.enum(["BUYER", "EXPORTER"]).default("BUYER"),
+    confirmedZeroExporterFreight: z.boolean().default(false),
     notes: z.string().trim().max(400).nullable().optional(),
     expenses: z
       .array(
@@ -148,4 +167,40 @@ export const RfqUpsertSchema = z.object({
       )
       .default([]),
   }),
+}).superRefine((data, ctx) => {
+  const milestones = data.paymentTerms.milestones;
+  if (milestones.length === 0) return;
+
+  let seenPct = false;
+  let seenFixed = false;
+
+  milestones.forEach((m, idx) => {
+    const hasPct = m.percentage !== null && m.percentage !== undefined;
+    const hasFixed = m.fixedAmount !== null && m.fixedAmount !== undefined;
+    if (hasPct && hasFixed) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["paymentTerms", "milestones", idx],
+        message: "Each payment milestone must specify either percentage OR fixed amount, never both.",
+      });
+    } else if (!hasPct && !hasFixed) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["paymentTerms", "milestones", idx],
+        message: "Each payment milestone must specify either a percentage or a fixed amount.",
+      });
+    }
+    if (hasPct) seenPct = true;
+    if (hasFixed) seenFixed = true;
+  });
+
+  if (seenPct && seenFixed) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["paymentTerms", "milestones"],
+      message: "Mixing percentage milestones and fixed-amount milestones in the same schedule is unsupported.",
+    });
+  }
 });
+
+export type RfqUpsertInput = z.infer<typeof RfqUpsertSchema>;

@@ -63,29 +63,6 @@ export async function POST(request: Request) {
         },
       });
 
-      // Seed baseline FX references (editable by company)
-      const today = new Date();
-      await tx.exchangeRate.createMany({
-        data: [
-          {
-            companyId: company.id,
-            sourceCurrency: "USD",
-            targetCurrency: "INR",
-            rate: "85.000000",
-            effectiveDate: today,
-            sourceNote: "Initial prototype FX reference (editable)",
-          },
-          {
-            companyId: company.id,
-            sourceCurrency: "EUR",
-            targetCurrency: "INR",
-            rate: "91.500000",
-            effectiveDate: today,
-            sourceNote: "Initial prototype FX reference (editable)",
-          },
-        ],
-      });
-
       const user = await tx.user.create({
         data: {
           companyId: company.id,

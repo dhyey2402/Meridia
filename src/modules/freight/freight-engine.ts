@@ -1,10 +1,14 @@
 import Decimal from "decimal.js";
 import type { CurrencyCode } from "@/lib/currency/decimal";
 import type {
+  AppliedRateSnapshot,
   ExchangeRateRecord,
   FreightInput,
 } from "@/modules/decisions/types";
-import { convertMoney } from "@/modules/pricing/currency-engine";
+import {
+  convertMoney,
+  toAppliedRateSnapshot,
+} from "@/modules/pricing/currency-engine";
 
 export interface FreightLineCalculation {
   expenseId: string;
@@ -23,18 +27,16 @@ export interface FreightCalculationOutput {
   buyerPaidTotalFreightBase: Decimal | null;
   expenses: FreightLineCalculation[];
   missingItems: string[];
-  appliedRates: Array<{
-    pair: string;
-    rate: string;
-    effectiveDate: string;
-    isInverse: boolean;
-  }>;
+  warnings: string[];
+  appliedRates: AppliedRateSnapshot[];
 }
 
 /**
  * Computes exporter-borne vs buyer-paid freight & logistics expenses.
  * Ensures exporter-paid expenses are counted exactly once and handles
  * FIXED_ORDER vs PER_UNIT bases explicitly.
+ * Requires explicit exporter-borne amount or confirmed zero when responsibility
+ * is EXPORTER_PAID or SPLIT.
  */
 export function evaluateFreightExpenses(
   freight: FreightInput,
@@ -46,14 +48,11 @@ export function evaluateFreightExpenses(
 ): FreightCalculationOutput {
   let exporterTotal = new Decimal(0);
   let buyerTotal = new Decimal(0);
+  let hasExplicitExporterExpense = false;
   const missingItems: string[] = [];
+  const warnings: string[] = [];
   const expenses: FreightLineCalculation[] = [];
-  const appliedRates: Array<{
-    pair: string;
-    rate: string;
-    effectiveDate: string;
-    isInverse: boolean;
-  }> = [];
+  const appliedRates: AppliedRateSnapshot[] = [];
 
   for (const exp of freight.expenses) {
     const rawAmount = new Decimal(exp.amount);
@@ -75,7 +74,7 @@ export function evaluateFreightExpenses(
 
     if (!converted) {
       missingItems.push(
-        `Missing FX rate ${lookup.pair} for freight expense (${exp.expenseType}).`
+        `Missing FX rate ${lookup.pair} (effective <= ${refDate}) for freight expense (${exp.expenseType}).`
       );
       expenses.push({
         expenseId: exp.id,
@@ -90,16 +89,16 @@ export function evaluateFreightExpenses(
       continue;
     }
 
-    if (exp.currency !== baseCurrency && lookup.rate && lookup.effectiveDate) {
-      appliedRates.push({
-        pair: lookup.pair,
-        rate: lookup.rate.toFixed(6),
-        effectiveDate: lookup.effectiveDate,
-        isInverse: lookup.isInverse,
-      });
+    if (exp.currency !== baseCurrency) {
+      const snap = toAppliedRateSnapshot(lookup);
+      if (snap) appliedRates.push(snap);
+      if (lookup.isStale) {
+        warnings.push(
+          `FX rate ${lookup.pair} (${lookup.effectiveDate}) used for freight expense is ${lookup.ageDays} days old.`
+        );
+      }
     }
 
-    // Determine effective payer: if overall responsibility is BUYER_PAID, treat unless SPLIT/EXPORTER_PAID explicitly says EXPORTER
     const effectivePayer =
       freight.responsibility === "BUYER_PAID"
         ? "BUYER"
@@ -108,6 +107,7 @@ export function evaluateFreightExpenses(
         : exp.responsibleParty;
 
     if (effectivePayer === "EXPORTER") {
+      hasExplicitExporterExpense = true;
       exporterTotal = exporterTotal.plus(converted);
     } else {
       buyerTotal = buyerTotal.plus(converted);
@@ -125,6 +125,16 @@ export function evaluateFreightExpenses(
     });
   }
 
+  if (
+    (freight.responsibility === "EXPORTER_PAID" || freight.responsibility === "SPLIT") &&
+    !hasExplicitExporterExpense &&
+    !freight.confirmedZeroExporterFreight
+  ) {
+    missingItems.push(
+      `Freight responsibility is ${freight.responsibility}, but no exporter-borne freight expense or confirmed zero-freight flag was provided.`
+    );
+  }
+
   if (missingItems.length > 0) {
     return {
       status: "MISSING",
@@ -132,6 +142,7 @@ export function evaluateFreightExpenses(
       buyerPaidTotalFreightBase: null,
       expenses,
       missingItems,
+      warnings,
       appliedRates,
     };
   }
@@ -142,6 +153,7 @@ export function evaluateFreightExpenses(
     buyerPaidTotalFreightBase: buyerTotal,
     expenses,
     missingItems,
+    warnings,
     appliedRates,
   };
 }

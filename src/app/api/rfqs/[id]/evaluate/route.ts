@@ -14,10 +14,18 @@ export async function POST(
     const { id } = await context.params;
 
     let expectedEditRevision: number | undefined;
+    let idempotencyKey: string | undefined;
+    const headerKey = request.headers.get("x-idempotency-key")?.trim();
+    if (headerKey) {
+      idempotencyKey = headerKey.slice(0, 128);
+    }
     try {
       const body = await request.json();
       if (typeof body?.expectedEditRevision === "number") {
         expectedEditRevision = body.expectedEditRevision;
+      }
+      if (typeof body?.idempotencyKey === "string" && body.idempotencyKey.trim().length > 0) {
+        idempotencyKey = body.idempotencyKey.trim().slice(0, 128);
       }
     } catch {
       // Optional JSON body
@@ -28,6 +36,7 @@ export async function POST(
       userId: session.userId,
       rfqId: id,
       expectedEditRevision,
+      idempotencyKey,
     });
 
     return NextResponse.json(output, { status: 201 });

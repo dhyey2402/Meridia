@@ -1,10 +1,10 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, Edit3, Plus, Save, Trash2, X } from "lucide-react";
 import {
   CartesianGrid,
   Line,
@@ -14,14 +14,26 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { toast } from "sonner";
 import { DecisionBadge, Skeleton } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input, Label, Select, Textarea } from "@/components/ui/input";
 import { formatMoney, type CurrencyCode } from "@/lib/currency/decimal";
 import { formatDisplayDate, toIsoDate } from "@/lib/dates/calendar";
 
+interface EditableOperation {
+  sequence: number;
+  operationName: string;
+  resourceId: string;
+  cycleTimeMinutes: string;
+  setupTimeMinutes: string;
+}
+
 export default function ProductDetailPage() {
   const params = useParams<{ id: string }>();
+  const queryClient = useQueryClient();
+  const [editing, setEditing] = useState(false);
 
   const { data, isLoading } = useQuery({
     queryKey: ["product", params.id],
@@ -30,6 +42,109 @@ export default function ProductDetailPage() {
       if (!res.ok) throw new Error("Not found");
       return res.json();
     },
+  });
+
+  const { data: resData } = useQuery({
+    queryKey: ["production-resources-for-product"],
+    queryFn: async () => (await fetch("/api/production/resources")).json(),
+  });
+  const resources = (resData?.resources || []) as Array<{
+    id: string;
+    code: string;
+    name: string;
+    isActive: boolean;
+  }>;
+
+  const [editForm, setEditForm] = useState<{
+    name: string;
+    category: string;
+    description: string;
+    materialType: string;
+    unit: string;
+    typicalBatchSize: string;
+    standardScrapPct: string;
+    defaultResourceId: string;
+    cycleTimeMinutes: string;
+    setupTimeMinutes: string;
+    defaultQaDays: string;
+    defaultPackagingDays: string;
+    operations: EditableOperation[];
+  } | null>(null);
+
+  const openEditor = () => {
+    const prod = data?.product;
+    if (!prod) return;
+    setEditForm({
+      name: prod.name || "",
+      category: prod.category || "",
+      description: prod.description || "",
+      materialType: prod.materialType || "",
+      unit: prod.unit || "PCS",
+      typicalBatchSize: String(prod.typicalBatchSize ?? 100),
+      standardScrapPct: String(prod.standardScrapPct ?? "2"),
+      defaultResourceId: prod.defaultResourceId || "",
+      cycleTimeMinutes: String(prod.cycleTimeMinutes ?? "10"),
+      setupTimeMinutes: String(prod.setupTimeMinutes ?? "60"),
+      defaultQaDays: String(prod.defaultQaDays ?? 2),
+      defaultPackagingDays: String(prod.defaultPackagingDays ?? 1),
+      operations: (prod.operations || []).map(
+        (op: {
+          sequence: number;
+          operationName: string;
+          resourceId: string;
+          cycleTimeMinutes: string;
+          setupTimeMinutes: string;
+        }) => ({
+          sequence: op.sequence,
+          operationName: op.operationName,
+          resourceId: op.resourceId,
+          cycleTimeMinutes: String(op.cycleTimeMinutes),
+          setupTimeMinutes: String(op.setupTimeMinutes),
+        })
+      ),
+    });
+    setEditing(true);
+  };
+
+  const saveMutation = useMutation({
+    mutationFn: async () => {
+      if (!editForm) return;
+      const res = await fetch(`/api/products/${params.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: editForm.name,
+          category: editForm.category,
+          description: editForm.description.trim() || null,
+          materialType: editForm.materialType,
+          unit: editForm.unit,
+          typicalBatchSize: Number(editForm.typicalBatchSize),
+          standardScrapPct: Number(editForm.standardScrapPct),
+          defaultResourceId: editForm.defaultResourceId || null,
+          cycleTimeMinutes: Number(editForm.cycleTimeMinutes),
+          setupTimeMinutes: Number(editForm.setupTimeMinutes),
+          defaultQaDays: Number(editForm.defaultQaDays),
+          defaultPackagingDays: Number(editForm.defaultPackagingDays),
+          operations: editForm.operations.map((op, idx) => ({
+            sequence: idx + 1,
+            operationName: op.operationName,
+            resourceId: op.resourceId,
+            cycleTimeMinutes: Number(op.cycleTimeMinutes),
+            setupTimeMinutes: Number(op.setupTimeMinutes),
+          })),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error?.message || "Failed to update product");
+      return json;
+    },
+    onSuccess: () => {
+      toast.success("Product & sequential operation routing updated");
+      setEditing(false);
+      queryClient.invalidateQueries({ queryKey: ["product", params.id] });
+      queryClient.invalidateQueries({ queryKey: ["products"] });
+    },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   if (isLoading) {
@@ -56,7 +171,7 @@ export default function ProductDetailPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="flex items-center gap-2.5">
             <span className="font-mono text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded">
@@ -66,16 +181,306 @@ export default function ProductDetailPage() {
           </div>
           <p className="text-xs text-slate-500 mt-1">
             {product.category} · {product.materialType} · Typical Batch:{" "}
-            {product.typicalBatchSize} {product.unit} · Scrap: {product.standardScrapPct}%
+            {product.typicalBatchSize} {product.unit} · Scrap: {product.standardScrapPct}% · QA{" "}
+            {product.defaultQaDays}d · Pack {product.defaultPackagingDays}d
           </p>
         </div>
-        <Button variant="outline" size="sm" asChild>
-          <Link href="/products">
-            <ArrowLeft className="h-3.5 w-3.5" />
-            All Products
-          </Link>
-        </Button>
+        <div className="flex items-center gap-2">
+          {!editing ? (
+            <Button size="sm" onClick={openEditor}>
+              <Edit3 className="h-3.5 w-3.5" />
+              Edit Product & Routing
+            </Button>
+          ) : (
+            <Button variant="outline" size="sm" onClick={() => setEditing(false)}>
+              <X className="h-3.5 w-3.5" />
+              Cancel Edit
+            </Button>
+          )}
+          <Button variant="outline" size="sm" asChild>
+            <Link href="/products">
+              <ArrowLeft className="h-3.5 w-3.5" />
+              All Products
+            </Link>
+          </Button>
+        </div>
       </div>
+
+      {editing && editForm && (
+        <Card className="border-teal-200 bg-teal-50/20">
+          <CardHeader>
+            <CardTitle>Edit Product Master & Multi-Operation Routing</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="space-y-1">
+                <Label>Product Name *</Label>
+                <Input
+                  value={editForm.name}
+                  onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Category</Label>
+                <Input
+                  value={editForm.category}
+                  onChange={(e) => setEditForm({ ...editForm, category: e.target.value })}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Material Type</Label>
+                <Input
+                  value={editForm.materialType}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, materialType: e.target.value })
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Unit</Label>
+                <Input
+                  value={editForm.unit}
+                  onChange={(e) => setEditForm({ ...editForm, unit: e.target.value })}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Typical Batch Size</Label>
+                <Input
+                  type="number"
+                  min="1"
+                  value={editForm.typicalBatchSize}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, typicalBatchSize: e.target.value })
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Standard Scrap (%)</Label>
+                <Input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="99.9"
+                  value={editForm.standardScrapPct}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, standardScrapPct: e.target.value })
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Default QA Duration (Days)</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  value={editForm.defaultQaDays}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, defaultQaDays: e.target.value })
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Default Packaging (Days)</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  value={editForm.defaultPackagingDays}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, defaultPackagingDays: e.target.value })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-slate-200 pt-3">
+              <div className="space-y-1">
+                <Label>Fallback Single Default Resource</Label>
+                <Select
+                  value={editForm.defaultResourceId}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, defaultResourceId: e.target.value })
+                  }
+                >
+                  <option value="">None / Use Operations Below</option>
+                  {resources
+                    .filter((r) => r.isActive)
+                    .map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.code} — {r.name}
+                      </option>
+                    ))}
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <Label>Default Cycle Time (min/unit)</Label>
+                <Input
+                  type="number"
+                  step="0.1"
+                  min="0.1"
+                  value={editForm.cycleTimeMinutes}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, cycleTimeMinutes: e.target.value })
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <Label>Default Setup Time (min/batch)</Label>
+                <Input
+                  type="number"
+                  step="1"
+                  min="0"
+                  value={editForm.setupTimeMinutes}
+                  onChange={(e) =>
+                    setEditForm({ ...editForm, setupTimeMinutes: e.target.value })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <Label>Description</Label>
+              <Textarea
+                rows={2}
+                value={editForm.description}
+                onChange={(e) =>
+                  setEditForm({ ...editForm, description: e.target.value })
+                }
+              />
+            </div>
+
+            <div className="border-t border-slate-200 pt-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="font-semibold text-slate-900">
+                    Sequential Multi-Operation Route ({editForm.operations.length})
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Leave empty to use the fallback single default resource above, or add sequential stages (Casting → CNC → Heat Treatment → Finishing).
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    setEditForm({
+                      ...editForm,
+                      operations: [
+                        ...editForm.operations,
+                        {
+                          sequence: editForm.operations.length + 1,
+                          operationName: "Machining / Operation",
+                          resourceId: resources[0]?.id || editForm.defaultResourceId || "",
+                          cycleTimeMinutes: "10",
+                          setupTimeMinutes: "30",
+                        },
+                      ],
+                    })
+                  }
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add Operation Step
+                </Button>
+              </div>
+
+              {editForm.operations.map((op, idx) => (
+                <div
+                  key={idx}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end rounded border border-slate-200 bg-white p-2.5"
+                >
+                  <div className="sm:col-span-1 text-center font-mono font-semibold text-slate-500 py-2">
+                    #{idx + 1}
+                  </div>
+                  <div className="sm:col-span-3 space-y-1">
+                    <Label>Operation Name</Label>
+                    <Input
+                      value={op.operationName}
+                      onChange={(e) => {
+                        const next = [...editForm.operations];
+                        next[idx] = { ...next[idx]!, operationName: e.target.value };
+                        setEditForm({ ...editForm, operations: next });
+                      }}
+                    />
+                  </div>
+                  <div className="sm:col-span-4 space-y-1">
+                    <Label>Production Resource</Label>
+                    <Select
+                      value={op.resourceId}
+                      onChange={(e) => {
+                        const next = [...editForm.operations];
+                        next[idx] = { ...next[idx]!, resourceId: e.target.value };
+                        setEditForm({ ...editForm, operations: next });
+                      }}
+                    >
+                      <option value="">Select resource...</option>
+                      {resources.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.code} — {r.name}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                  <div className="sm:col-span-2 space-y-1">
+                    <Label>Cycle (min/u)</Label>
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      value={op.cycleTimeMinutes}
+                      onChange={(e) => {
+                        const next = [...editForm.operations];
+                        next[idx] = { ...next[idx]!, cycleTimeMinutes: e.target.value };
+                        setEditForm({ ...editForm, operations: next });
+                      }}
+                    />
+                  </div>
+                  <div className="sm:col-span-1 space-y-1">
+                    <Label>Setup (m)</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      value={op.setupTimeMinutes}
+                      onChange={(e) => {
+                        const next = [...editForm.operations];
+                        next[idx] = { ...next[idx]!, setupTimeMinutes: e.target.value };
+                        setEditForm({ ...editForm, operations: next });
+                      }}
+                    />
+                  </div>
+                  <div className="sm:col-span-1 flex justify-end">
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      onClick={() =>
+                        setEditForm({
+                          ...editForm,
+                          operations: editForm.operations.filter((_, i) => i !== idx),
+                        })
+                      }
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" size="sm" onClick={() => setEditing(false)}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                disabled={saveMutation.isPending}
+                onClick={() => saveMutation.mutate()}
+              >
+                <Save className="h-3.5 w-3.5" />
+                {saveMutation.isPending ? "Saving..." : "Save Product & Routing"}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card>

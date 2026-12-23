@@ -60,7 +60,9 @@ async function main() {
     data: {
       companyId: company.id,
       defaultTargetMargin: "0.2000",
-      minAcceptableMargin: "0.1200",
+      minAcceptableMargin: "0.1800",
+      marginTolerance: "0.0010",
+      maxOrderConcessionBase: null,
       availableWorkingCapital: "1500000.00",
       committedWorkingCapital: "300000.00",
       defaultEfficiencyPct: "85.00",
@@ -363,28 +365,13 @@ async function main() {
             fixedOrderExpense: (l.fixedInr ?? 0).toFixed(2),
           })),
         },
-        ...(opts.materials && opts.materials.length > 0
-          ? {
-              materialRequirements: {
-                create: opts.materials.map((m) => ({
-                  materialName: m.name,
-                  requiredQuantity: m.req.toFixed(3),
-                  availableQuantity: m.avail.toFixed(3),
-                  unit: "KG",
-                  procurementLeadDays: m.leadDays,
-                  totalCost: m.costInr ? m.costInr.toFixed(2) : null,
-                  currency: "INR",
-                  supplierPaymentTerm: m.term ?? "ADVANCE_ON_ORDER",
-                })),
-              },
-            }
-          : {}),
         freightDetails: {
           create: {
             responsibility: opts.freightResp,
             incotermReference: opts.incoterm,
             namedLocation: opts.destinationPort,
             insuranceResponsibility: opts.freightResp === "EXPORTER_PAID" ? "EXPORTER" : "BUYER",
+            confirmedZeroExporterFreight: opts.freightResp === "BUYER_PAID",
             expenses:
               opts.freightAmountInr && opts.freightAmountInr > 0
                 ? {
@@ -405,7 +392,7 @@ async function main() {
           create: {
             structureType: opts.advancePct === 100 ? "FULL_ADVANCE" : opts.advancePct === 0 ? "CREDIT_PERIOD" : "PARTIAL_ADVANCE",
             creditDays: opts.creditDays,
-            triggerEvent: "SHIPMENT_DATE",
+            triggerEvent: "CARGO_READY",
             milestones: {
               create:
                 opts.advancePct === 100
@@ -423,10 +410,10 @@ async function main() {
                   ? [
                       {
                         sequence: 1,
-                        description: `100% Net ${opts.creditDays} Days from Shipment`,
+                        description: `100% Net ${opts.creditDays} Days from Cargo Ready`,
                         percentage: "100.000",
                         daysAfterTrigger: opts.creditDays,
-                        triggerEvent: "SHIPMENT_DATE",
+                        triggerEvent: "CARGO_READY",
                         currency: opts.currency,
                       },
                     ]
@@ -441,10 +428,10 @@ async function main() {
                       },
                       {
                         sequence: 2,
-                        description: `${balPct}% Balance Net ${opts.creditDays}d from Shipment`,
+                        description: `${balPct}% Balance Net ${opts.creditDays}d from Cargo Ready`,
                         percentage: balPct.toFixed(3),
                         daysAfterTrigger: opts.creditDays,
-                        triggerEvent: "SHIPMENT_DATE",
+                        triggerEvent: "CARGO_READY",
                         currency: opts.currency,
                       },
                     ],
@@ -452,7 +439,28 @@ async function main() {
           },
         },
       },
+      include: {
+        lineItems: { orderBy: { lineNumber: "asc" } },
+      },
     });
+
+    if (opts.materials && opts.materials.length > 0) {
+      await prisma.materialRequirement.createMany({
+        data: opts.materials.map((m) => ({
+          rfqId: rfq.id,
+          rfqLineItemId: opts.lines.length === 1 ? (rfq.lineItems[0]?.id ?? null) : null,
+          coversCostComponentCategory: m.costInr ? "RAW_MATERIAL" : null,
+          materialName: m.name,
+          requiredQuantity: m.req.toFixed(3),
+          availableQuantity: m.avail.toFixed(3),
+          unit: "KG",
+          procurementLeadDays: m.leadDays,
+          totalCost: m.costInr ? m.costInr.toFixed(2) : null,
+          currency: "INR",
+          supplierPaymentTerm: m.term ?? "ADVANCE_ON_ORDER",
+        })),
+      });
+    }
 
     if (opts.evaluate !== false) {
       const res = await executeAndPersistEvaluation({

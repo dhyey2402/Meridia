@@ -85,23 +85,33 @@ export default async function EditRfqPage(props: {
       scrapPctOverride: li.scrapPctOverride?.toString() ?? "",
       fixedOrderExpense: li.fixedOrderExpense.toString(),
     })),
-    materials: rfq.materialRequirements.map((m) => ({
-      materialName: m.materialName,
-      requiredQuantity: m.requiredQuantity.toString(),
-      availableQuantity: m.availableQuantity.toString(),
-      unit: m.unit,
-      procurementLeadDays: String(m.procurementLeadDays),
-      expectedArrivalDate: m.expectedArrivalDate ? toIsoDate(m.expectedArrivalDate) : "",
-      totalCost: m.totalCost?.toString() ?? "",
-      currency: m.currency as CurrencyCode,
-      supplierPaymentTerm: m.supplierPaymentTerm,
-      supplierPaymentDate: m.supplierPaymentDate ? toIsoDate(m.supplierPaymentDate) : "",
-    })),
+    materials: rfq.materialRequirements.map((m) => {
+      const linkedIdx = m.rfqLineItemId
+        ? rfq.lineItems.findIndex((li) => li.id === m.rfqLineItemId)
+        : -1;
+      return {
+        rfqLineItemId: m.rfqLineItemId ?? null,
+        rfqLineIndex: linkedIdx >= 0 ? linkedIdx : null,
+        coversCostComponentCategory: m.coversCostComponentCategory ?? "RAW_MATERIAL",
+        materialName: m.materialName,
+        requiredQuantity: m.requiredQuantity.toString(),
+        availableQuantity: m.availableQuantity.toString(),
+        unit: m.unit,
+        procurementLeadDays: String(m.procurementLeadDays),
+        expectedArrivalDate: m.expectedArrivalDate ? toIsoDate(m.expectedArrivalDate) : "",
+        totalCost: m.totalCost?.toString() ?? "",
+        currency: m.currency as CurrencyCode,
+        supplierPaymentTerm: m.supplierPaymentTerm,
+        supplierPaymentDate: m.supplierPaymentDate ? toIsoDate(m.supplierPaymentDate) : "",
+      };
+    }),
     freight: {
       responsibility: rfq.freightDetails?.responsibility ?? "BUYER_PAID",
       incotermReference: rfq.freightDetails?.incotermReference ?? "",
       namedLocation: rfq.freightDetails?.namedLocation ?? "",
       insuranceResponsibility: rfq.freightDetails?.insuranceResponsibility ?? "BUYER",
+      confirmedZeroExporterFreight:
+        rfq.freightDetails?.confirmedZeroExporterFreight ?? false,
       expenses: (rfq.freightDetails?.expenses ?? []).map((e) => ({
         expenseType: e.expenseType,
         costBasis: (e.costBasis === "PER_UNIT" ? "PER_UNIT" : "FIXED_ORDER") as

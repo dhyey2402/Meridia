@@ -2,6 +2,7 @@ import Decimal from "decimal.js";
 import { type CurrencyCode, roundMoney } from "@/lib/currency/decimal";
 import { addCalendarDays, toIsoDate, toUtcDate } from "@/lib/dates/calendar";
 import type {
+  AppliedRateSnapshot,
   AssessmentStatus,
   CashFlowEventOutput,
   CashFlowOutput,
@@ -10,7 +11,10 @@ import type {
   ProductionScheduleOutput,
 } from "@/modules/decisions/types";
 import type { FreightCalculationOutput } from "@/modules/freight/freight-engine";
-import { convertMoney } from "@/modules/pricing/currency-engine";
+import {
+  convertMoney,
+  toAppliedRateSnapshot,
+} from "@/modules/pricing/currency-engine";
 import { resolvePaymentMilestones } from "@/modules/payment-terms/payment-engine";
 
 export interface RawCashEvent {
@@ -59,7 +63,6 @@ export function simulateChronologicalCashFlow(args: {
     baseCurrency,
   } = args;
 
-  // Sort chronologically; on same date, OUTFLOW (0) before INFLOW (1)
   const sorted = [...events].sort((a, b) => {
     const cmp = a.eventDate.localeCompare(b.eventDate);
     if (cmp !== 0) return cmp;
@@ -168,7 +171,7 @@ export function runCashFlowEngine(args: {
   pricing: PricingEngineOutput;
   schedule: ProductionScheduleOutput;
   freightResult: FreightCalculationOutput;
-}): CashFlowOutput {
+}): { cashFlow: CashFlowOutput; appliedRates: AppliedRateSnapshot[] } {
   const { input, pricing, schedule, freightResult } = args;
   const baseCurrency = input.rules.baseCurrency;
   const orderCurrency = input.orderCurrency;
@@ -185,32 +188,36 @@ export function runCashFlowEngine(args: {
 
   const missingItems: string[] = [];
   const warnings: string[] = [];
+  const appliedRates: AppliedRateSnapshot[] = [];
 
   if (pricing.totalExporterCostBase === null || !pricing.fxRateOrderToBase) {
     missingItems.push(
       "Cash-flow simulation requires complete cost and exchange-rate data."
     );
     return {
-      workingCapitalStatus: "MISSING",
-      paymentTermsStatus: "MISSING",
-      totalInflowsBase: "0.00",
-      totalOutflowsBase: "0.00",
-      netCashFlowBase: "0.00",
-      peakCashRequirementBase: "0.00",
-      peakCashDate: null,
-      availableWorkingCapitalBase: availableWc.toFixed(2),
-      committedWorkingCapitalBase: committedWc.toFixed(2),
-      availableUncommittedWcBase: availableUncommittedWc.toFixed(2),
-      fundingGapBase: "0.00",
-      cashRecoveryDate: null,
-      advancePct: "0.00",
-      advanceAmountBase: "0.00",
-      creditDays: input.paymentTerms.creditDays,
-      deficitPeriods: [],
-      events: [],
-      sameDayOrderingAssumption: SAME_DAY_ORDERING_ASSUMPTION,
-      missingItems,
-      warnings,
+      cashFlow: {
+        workingCapitalStatus: "MISSING",
+        paymentTermsStatus: "MISSING",
+        totalInflowsBase: "0.00",
+        totalOutflowsBase: "0.00",
+        netCashFlowBase: "0.00",
+        peakCashRequirementBase: "0.00",
+        peakCashDate: null,
+        availableWorkingCapitalBase: availableWc.toFixed(2),
+        committedWorkingCapitalBase: committedWc.toFixed(2),
+        availableUncommittedWcBase: availableUncommittedWc.toFixed(2),
+        fundingGapBase: "0.00",
+        cashRecoveryDate: null,
+        advancePct: "0.00",
+        advanceAmountBase: "0.00",
+        creditDays: input.paymentTerms.creditDays,
+        deficitPeriods: [],
+        events: [],
+        sameDayOrderingAssumption: SAME_DAY_ORDERING_ASSUMPTION,
+        missingItems,
+        warnings,
+      },
+      appliedRates,
     };
   }
 
@@ -247,29 +254,33 @@ export function runCashFlowEngine(args: {
 
   missingItems.push(...paymentRes.missingItems);
   warnings.push(...paymentRes.warnings);
+  appliedRates.push(...paymentRes.appliedRates);
 
   if (paymentRes.status === "MISSING") {
     return {
-      workingCapitalStatus: "MISSING",
-      paymentTermsStatus: "MISSING",
-      totalInflowsBase: "0.00",
-      totalOutflowsBase: "0.00",
-      netCashFlowBase: "0.00",
-      peakCashRequirementBase: "0.00",
-      peakCashDate: null,
-      availableWorkingCapitalBase: availableWc.toFixed(2),
-      committedWorkingCapitalBase: committedWc.toFixed(2),
-      availableUncommittedWcBase: availableUncommittedWc.toFixed(2),
-      fundingGapBase: "0.00",
-      cashRecoveryDate: null,
-      advancePct: paymentRes.advancePct.toFixed(2),
-      advanceAmountBase: paymentRes.advanceAmountBase.toFixed(2),
-      creditDays: paymentRes.totalCreditDays,
-      deficitPeriods: [],
-      events: [],
-      sameDayOrderingAssumption: SAME_DAY_ORDERING_ASSUMPTION,
-      missingItems,
-      warnings,
+      cashFlow: {
+        workingCapitalStatus: "MISSING",
+        paymentTermsStatus: "MISSING",
+        totalInflowsBase: "0.00",
+        totalOutflowsBase: "0.00",
+        netCashFlowBase: "0.00",
+        peakCashRequirementBase: "0.00",
+        peakCashDate: null,
+        availableWorkingCapitalBase: availableWc.toFixed(2),
+        committedWorkingCapitalBase: committedWc.toFixed(2),
+        availableUncommittedWcBase: availableUncommittedWc.toFixed(2),
+        fundingGapBase: "0.00",
+        cashRecoveryDate: null,
+        advancePct: paymentRes.advancePct.toFixed(2),
+        advanceAmountBase: paymentRes.advanceAmountBase.toFixed(2),
+        creditDays: paymentRes.totalCreditDays,
+        deficitPeriods: [],
+        events: [],
+        sameDayOrderingAssumption: SAME_DAY_ORDERING_ASSUMPTION,
+        missingItems,
+        warnings,
+      },
+      appliedRates,
     };
   }
 
@@ -289,110 +300,151 @@ export function runCashFlowEngine(args: {
     });
   }
 
-  // 2. Material Purchase Outflows (explicit material costs)
-  let hasExplicitMaterialCashOutflow = false;
-  let explicitMaterialCostBase = new Decimal(0);
+  // 2. Material Purchase Outflows with explicit per-line & component matching
+  // Map: `${lineItemId}:${category}` -> total explicit supplier cash covered in Base currency
+  const coveredLineComponentBase = new Map<string, Decimal>();
+  let unlinkedMaterialCostBase = new Decimal(0);
+  const unlinkedMaterialRows: string[] = [];
 
   for (const mat of input.materials) {
-    if (mat.totalCost && new Decimal(mat.totalCost).gt(0)) {
-      hasExplicitMaterialCashOutflow = true;
-      const matAmt = new Decimal(mat.totalCost);
-      const { converted } = convertMoney(
-        matAmt,
-        mat.currency,
-        baseCurrency,
-        input.exchangeRates,
-        input.evaluationReferenceDate,
-        input.rules.fxStalenessDays
+    if (!mat.totalCost || new Decimal(mat.totalCost).lte(0)) continue;
+
+    const matAmt = new Decimal(mat.totalCost);
+    const { converted, lookup } = convertMoney(
+      matAmt,
+      mat.currency,
+      baseCurrency,
+      input.exchangeRates,
+      input.evaluationReferenceDate,
+      input.rules.fxStalenessDays
+    );
+    if (!converted) {
+      missingItems.push(
+        `Missing FX rate (${lookup.pair}, effective <= ${input.evaluationReferenceDate}) for material "${mat.materialName}".`
       );
-      if (!converted) {
-        missingItems.push(
-          `Missing FX rate (${mat.currency} -> ${baseCurrency}) for material "${mat.materialName}".`
-        );
-        continue;
-      }
-      explicitMaterialCostBase = explicitMaterialCostBase.plus(converted);
+      continue;
+    }
+    if (mat.currency !== baseCurrency) {
+      const snap = toAppliedRateSnapshot(lookup);
+      if (snap) appliedRates.push(snap);
+    }
 
-      const arrivalDate =
-        mat.expectedArrivalDate ||
-        schedule.materialReadyDate ||
-        orderConfirmDate;
+    // Track explicit per-line coverage
+    if (mat.rfqLineItemId) {
+      const targetCategory = mat.coversCostComponentCategory ?? "RAW_MATERIAL";
+      const key = `${mat.rfqLineItemId}:${targetCategory}`;
+      coveredLineComponentBase.set(
+        key,
+        (coveredLineComponentBase.get(key) ?? new Decimal(0)).plus(converted)
+      );
+    } else if (input.lineItems.length === 1 && input.lineItems[0]) {
+      // Unambiguous single-line order: safely attribute to that single line's RAW_MATERIAL (or explicit category)
+      const targetCategory = mat.coversCostComponentCategory ?? "RAW_MATERIAL";
+      const key = `${input.lineItems[0].id}:${targetCategory}`;
+      coveredLineComponentBase.set(
+        key,
+        (coveredLineComponentBase.get(key) ?? new Decimal(0)).plus(converted)
+      );
+    } else {
+      // Multi-line order without rfqLineItemId linkage -> check if ambiguous
+      unlinkedMaterialCostBase = unlinkedMaterialCostBase.plus(converted);
+      unlinkedMaterialRows.push(mat.materialName);
+    }
 
-      if (mat.supplierPaymentDate) {
-        rawEvents.push({
-          eventDate: toIsoDate(mat.supplierPaymentDate),
-          direction: "OUTFLOW",
-          category: "RAW_MATERIAL",
-          description: `Material procurement: ${mat.materialName}`,
-          amountOrderCurrency: converted.div(fxOrderToBase),
-          currency: orderCurrency,
-          amountBaseCurrency: converted,
-          isConfirmed: false,
-        });
-      } else if (mat.supplierPaymentTerm === "ADVANCE_ON_ORDER") {
-        rawEvents.push({
+    // Determine supplier payment date
+    const matReadyFallback =
+      mat.expectedArrivalDate ||
+      (mat.procurementLeadDays > 0
+        ? toIsoDate(addCalendarDays(toUtcDate(orderConfirmDate), mat.procurementLeadDays))
+        : schedule.materialReadyDate || orderConfirmDate);
+
+    if (mat.supplierPaymentDate) {
+      rawEvents.push({
+        eventDate: toIsoDate(mat.supplierPaymentDate),
+        direction: "OUTFLOW",
+        category: "RAW_MATERIAL",
+        description: `Material procurement: ${mat.materialName}`,
+        amountOrderCurrency: converted.div(fxOrderToBase),
+        currency: orderCurrency,
+        amountBaseCurrency: converted,
+        isConfirmed: false,
+      });
+    } else if (mat.supplierPaymentTerm === "ADVANCE_ON_ORDER") {
+      rawEvents.push({
+        eventDate: orderConfirmDate,
+        direction: "OUTFLOW",
+        category: "RAW_MATERIAL",
+        description: `Material advance: ${mat.materialName}`,
+        amountOrderCurrency: converted.div(fxOrderToBase),
+        currency: orderCurrency,
+        amountBaseCurrency: converted,
+        isConfirmed: false,
+      });
+    } else if (mat.supplierPaymentTerm === "ON_ARRIVAL") {
+      rawEvents.push({
+        eventDate: matReadyFallback,
+        direction: "OUTFLOW",
+        category: "RAW_MATERIAL",
+        description: `Material on arrival: ${mat.materialName}`,
+        amountOrderCurrency: converted.div(fxOrderToBase),
+        currency: orderCurrency,
+        amountBaseCurrency: converted,
+        isConfirmed: false,
+      });
+    } else if (mat.supplierPaymentTerm === "NET_30") {
+      rawEvents.push({
+        eventDate: toIsoDate(addCalendarDays(toUtcDate(matReadyFallback), 30)),
+        direction: "OUTFLOW",
+        category: "RAW_MATERIAL",
+        description: `Material Net 30: ${mat.materialName}`,
+        amountOrderCurrency: converted.div(fxOrderToBase),
+        currency: orderCurrency,
+        amountBaseCurrency: converted,
+        isConfirmed: false,
+      });
+    } else {
+      const halfBase = converted.div(2);
+      const halfOrder = halfBase.div(fxOrderToBase);
+      rawEvents.push(
+        {
           eventDate: orderConfirmDate,
           direction: "OUTFLOW",
           category: "RAW_MATERIAL",
-          description: `Material advance: ${mat.materialName}`,
-          amountOrderCurrency: converted.div(fxOrderToBase),
+          description: `Material 50% advance: ${mat.materialName}`,
+          amountOrderCurrency: halfOrder,
           currency: orderCurrency,
-          amountBaseCurrency: converted,
+          amountBaseCurrency: halfBase,
           isConfirmed: false,
-        });
-      } else if (mat.supplierPaymentTerm === "ON_ARRIVAL") {
-        rawEvents.push({
-          eventDate: arrivalDate,
+        },
+        {
+          eventDate: matReadyFallback,
           direction: "OUTFLOW",
           category: "RAW_MATERIAL",
-          description: `Material on arrival: ${mat.materialName}`,
-          amountOrderCurrency: converted.div(fxOrderToBase),
+          description: `Material 50% on arrival: ${mat.materialName}`,
+          amountOrderCurrency: halfOrder,
           currency: orderCurrency,
-          amountBaseCurrency: converted,
+          amountBaseCurrency: halfBase,
           isConfirmed: false,
-        });
-      } else if (mat.supplierPaymentTerm === "NET_30") {
-        rawEvents.push({
-          eventDate: toIsoDate(addCalendarDays(toUtcDate(arrivalDate), 30)),
-          direction: "OUTFLOW",
-          category: "RAW_MATERIAL",
-          description: `Material Net 30: ${mat.materialName}`,
-          amountOrderCurrency: converted.div(fxOrderToBase),
-          currency: orderCurrency,
-          amountBaseCurrency: converted,
-          isConfirmed: false,
-        });
-      } else {
-        // SPLIT_50_50
-        const halfBase = converted.div(2);
-        const halfOrder = halfBase.div(fxOrderToBase);
-        rawEvents.push(
-          {
-            eventDate: orderConfirmDate,
-            direction: "OUTFLOW",
-            category: "RAW_MATERIAL",
-            description: `Material 50% advance: ${mat.materialName}`,
-            amountOrderCurrency: halfOrder,
-            currency: orderCurrency,
-            amountBaseCurrency: halfBase,
-            isConfirmed: false,
-          },
-          {
-            eventDate: arrivalDate,
-            direction: "OUTFLOW",
-            category: "RAW_MATERIAL",
-            description: `Material 50% on arrival: ${mat.materialName}`,
-            amountOrderCurrency: halfOrder,
-            currency: orderCurrency,
-            amountBaseCurrency: halfBase,
-            isConfirmed: false,
-          }
-        );
-      }
+        }
+      );
     }
   }
 
-  // 3. Manufacturing & Conversion Cash Outflows (avoiding double-counting material & non-cash overhead)
+  // Flag ambiguity if a multi-line order has unlinked priced material rows overlapping line RAW_MATERIAL components
+  if (unlinkedMaterialCostBase.gt(0) && input.lineItems.length > 1) {
+    const linesWithRawMat = pricing.costResolutions.filter((lr) =>
+      lr.componentBreakdownBase.some(
+        (c) => c.category === "RAW_MATERIAL" && c.isCashOutflow && new Decimal(c.amountBase).gt(0)
+      )
+    );
+    if (linesWithRawMat.length > 0) {
+      missingItems.push(
+        `Multi-line order has unlinked material purchase cost(s) (${unlinkedMaterialRows.join(", ")}) without specifying which RFQ line item they cover, creating ambiguous cash-flow deduplication.`
+      );
+    }
+  }
+
+  // 3. Per-Line Manufacturing, Conversion, QA & Packaging Cash Outflows (with exact partial coverage!)
   const prodStartDate =
     schedule.earliestProductionStartDate || schedule.materialReadyDate || orderConfirmDate;
   const prodEndDate = schedule.productionCompletionDate || prodStartDate;
@@ -401,7 +453,7 @@ export function runCashFlowEngine(args: {
 
   let mfgCashBase = new Decimal(0);
   let qaPackCashBase = new Decimal(0);
-  let rawMatFromComponentsBase = new Decimal(0);
+  let uncoveredRawMatBase = new Decimal(0);
   let nonCashExcludedBase = new Decimal(0);
 
   for (const lineRes of pricing.costResolutions) {
@@ -409,9 +461,9 @@ export function runCashFlowEngine(args: {
       if (lineRes.unitCashManufacturingCostBase) {
         const lineInput = input.lineItems.find((l) => l.id === lineRes.lineItemId);
         const qty = new Decimal(lineInput?.quantity || 0);
-        mfgCashBase = mfgCashBase.plus(
-          new Decimal(lineRes.unitCashManufacturingCostBase).mul(qty)
-        );
+        const lineCash = new Decimal(lineRes.unitCashManufacturingCostBase).mul(qty);
+        const covered = coveredLineComponentBase.get(`${lineRes.lineItemId}:RAW_MATERIAL`) ?? new Decimal(0);
+        mfgCashBase = mfgCashBase.plus(Decimal.max(new Decimal(0), lineCash.minus(covered)));
       }
     } else {
       for (const comp of lineRes.componentBreakdownBase) {
@@ -420,17 +472,28 @@ export function runCashFlowEngine(args: {
           nonCashExcludedBase = nonCashExcludedBase.plus(amt);
           continue;
         }
+        const key = `${lineRes.lineItemId}:${comp.category}`;
+        const covered = coveredLineComponentBase.get(key) ?? new Decimal(0);
+        const remainingCash = Decimal.max(new Decimal(0), amt.minus(covered));
+        if (covered.gt(0)) {
+          // Consume matched coverage so multiple identical components aren't double-credited
+          coveredLineComponentBase.set(
+            key,
+            Decimal.max(new Decimal(0), covered.minus(amt))
+          );
+        }
+
+        if (remainingCash.lte(0)) continue;
+
         if (comp.category === "RAW_MATERIAL") {
-          if (!hasExplicitMaterialCashOutflow) {
-            rawMatFromComponentsBase = rawMatFromComponentsBase.plus(amt);
-          }
+          uncoveredRawMatBase = uncoveredRawMatBase.plus(remainingCash);
         } else if (
           comp.category === "QUALITY_ASSURANCE" ||
           comp.category === "PACKAGING"
         ) {
-          qaPackCashBase = qaPackCashBase.plus(amt);
+          qaPackCashBase = qaPackCashBase.plus(remainingCash);
         } else {
-          mfgCashBase = mfgCashBase.plus(amt);
+          mfgCashBase = mfgCashBase.plus(remainingCash);
         }
       }
     }
@@ -456,15 +519,15 @@ export function runCashFlowEngine(args: {
     );
   }
 
-  if (rawMatFromComponentsBase.gt(0)) {
+  if (uncoveredRawMatBase.gt(0)) {
     rawEvents.push({
       eventDate: orderConfirmDate,
       direction: "OUTFLOW",
       category: "RAW_MATERIAL",
-      description: "Raw material procurement (from product cost structure)",
-      amountOrderCurrency: rawMatFromComponentsBase.div(fxOrderToBase),
+      description: "Uncovered raw material cash outlay (from product cost structure)",
+      amountOrderCurrency: uncoveredRawMatBase.div(fxOrderToBase),
       currency: orderCurrency,
-      amountBaseCurrency: rawMatFromComponentsBase,
+      amountBaseCurrency: uncoveredRawMatBase,
       isConfirmed: false,
     });
   }
@@ -544,30 +607,32 @@ export function runCashFlowEngine(args: {
 
   if (missingItems.length > 0) {
     return {
-      workingCapitalStatus: "MISSING",
-      paymentTermsStatus: paymentRes.status,
-      totalInflowsBase: "0.00",
-      totalOutflowsBase: "0.00",
-      netCashFlowBase: "0.00",
-      peakCashRequirementBase: "0.00",
-      peakCashDate: null,
-      availableWorkingCapitalBase: availableWc.toFixed(2),
-      committedWorkingCapitalBase: committedWc.toFixed(2),
-      availableUncommittedWcBase: availableUncommittedWc.toFixed(2),
-      fundingGapBase: "0.00",
-      cashRecoveryDate: null,
-      advancePct: paymentRes.advancePct.toFixed(2),
-      advanceAmountBase: paymentRes.advanceAmountBase.toFixed(2),
-      creditDays: paymentRes.totalCreditDays,
-      deficitPeriods: [],
-      events: [],
-      sameDayOrderingAssumption: SAME_DAY_ORDERING_ASSUMPTION,
-      missingItems,
-      warnings,
+      cashFlow: {
+        workingCapitalStatus: "MISSING",
+        paymentTermsStatus: paymentRes.status,
+        totalInflowsBase: "0.00",
+        totalOutflowsBase: "0.00",
+        netCashFlowBase: "0.00",
+        peakCashRequirementBase: "0.00",
+        peakCashDate: null,
+        availableWorkingCapitalBase: availableWc.toFixed(2),
+        committedWorkingCapitalBase: committedWc.toFixed(2),
+        availableUncommittedWcBase: availableUncommittedWc.toFixed(2),
+        fundingGapBase: "0.00",
+        cashRecoveryDate: null,
+        advancePct: paymentRes.advancePct.toFixed(2),
+        advanceAmountBase: paymentRes.advanceAmountBase.toFixed(2),
+        creditDays: paymentRes.totalCreditDays,
+        deficitPeriods: [],
+        events: [],
+        sameDayOrderingAssumption: SAME_DAY_ORDERING_ASSUMPTION,
+        missingItems,
+        warnings,
+      },
+      appliedRates,
     };
   }
 
-  // 5. Simulate chronological cash flow
   const sim = simulateChronologicalCashFlow({
     events: rawEvents,
     availableWorkingCapitalBase: availableWc,
@@ -578,28 +643,33 @@ export function runCashFlowEngine(args: {
   const wcStatus: AssessmentStatus = sim.fundingGapBase.lte(new Decimal("0.01"))
     ? "PASS"
     : "FAIL";
-  const ptStatus: AssessmentStatus = wcStatus === "PASS" ? "PASS" : "FAIL";
+  const ptStatus: AssessmentStatus =
+    paymentRes.status === "FAIL" || wcStatus === "FAIL" ? "FAIL" : "PASS";
 
   return {
-    workingCapitalStatus: wcStatus,
-    paymentTermsStatus: ptStatus,
-    totalInflowsBase: sim.totalInflowsBase.toFixed(2),
-    totalOutflowsBase: sim.totalOutflowsBase.toFixed(2),
-    netCashFlowBase: sim.netCashFlowBase.toFixed(2),
-    peakCashRequirementBase: sim.peakCashRequirementBase.toFixed(2),
-    peakCashDate: sim.peakCashDate,
-    availableWorkingCapitalBase: availableWc.toFixed(2),
-    committedWorkingCapitalBase: committedWc.toFixed(2),
-    availableUncommittedWcBase: sim.availableUncommittedWcBase.toFixed(2),
-    fundingGapBase: sim.fundingGapBase.toFixed(2),
-    cashRecoveryDate: sim.cashRecoveryDate,
-    advancePct: paymentRes.advancePct.toFixed(2),
-    advanceAmountBase: paymentRes.advanceAmountBase.toFixed(2),
-    creditDays: paymentRes.totalCreditDays,
-    deficitPeriods: sim.deficitPeriods,
-    events: sim.timelineEvents,
-    sameDayOrderingAssumption: SAME_DAY_ORDERING_ASSUMPTION,
-    missingItems,
-    warnings,
+    cashFlow: {
+      workingCapitalStatus: wcStatus,
+      paymentTermsStatus: ptStatus,
+      totalInflowsBase: sim.totalInflowsBase.toFixed(2),
+      totalOutflowsBase: sim.totalOutflowsBase.toFixed(2),
+      netCashFlowBase: sim.netCashFlowBase.toFixed(2),
+      peakCashRequirementBase: sim.peakCashRequirementBase.toFixed(2),
+      peakCashDate: sim.peakCashDate,
+      availableWorkingCapitalBase: availableWc.toFixed(2),
+      committedWorkingCapitalBase: committedWc.toFixed(2),
+      availableUncommittedWcBase: sim.availableUncommittedWcBase.toFixed(2),
+      fundingGapBase: sim.fundingGapBase.toFixed(2),
+      cashRecoveryDate: sim.cashRecoveryDate,
+      advancePct: paymentRes.advancePct.toFixed(2),
+      advanceAmountBase: paymentRes.advanceAmountBase.toFixed(2),
+      creditDays: paymentRes.totalCreditDays,
+      deficitPeriods: sim.deficitPeriods,
+      events: sim.timelineEvents,
+      sameDayOrderingAssumption: SAME_DAY_ORDERING_ASSUMPTION,
+      missingItems,
+      paymentFailureItems: paymentRes.failureItems,
+      warnings,
+    },
+    appliedRates,
   };
 }

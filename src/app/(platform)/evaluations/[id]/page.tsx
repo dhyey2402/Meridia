@@ -70,12 +70,13 @@ export default function EvaluationResultsPage() {
 
   const [customScenario, setCustomScenario] = useState({
     name: "Custom Counter-Offer",
-    unitPriceMultiplierPct: "5",
+    unitPriceMultiplierPct: "",
     revisedCargoReadyDate: "",
-    advancePct: "50",
-    creditDays: "30",
+    advancePct: "",
+    creditDays: "",
     freightResponsibility: "",
   });
+  const [pendingEvalKey, setPendingEvalKey] = useState<string | null>(null);
 
   const { data, isLoading, error } = useQuery({
     queryKey: ["evaluation", params.id],
@@ -87,20 +88,30 @@ export default function EvaluationResultsPage() {
   });
 
   const reEvaluateMutation = useMutation({
-    mutationFn: async (rfqId: string) => {
-      const res = await fetch(`/api/rfqs/${rfqId}/evaluate`, { method: "POST" });
+    mutationFn: async (args: { rfqId: string; idempotencyKey: string }) => {
+      const res = await fetch(`/api/rfqs/${args.rfqId}/evaluate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idempotencyKey: args.idempotencyKey }),
+      });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error?.message || "Re-evaluation failed");
       return json;
     },
     onSuccess: (res) => {
+      setPendingEvalKey(null);
       toast.success(
-        `Created Evaluation v${res.versionNumber} -> ${res.result.primaryDecision}`
+        res.deduplicated
+          ? `Returned existing Evaluation v${res.versionNumber} (idempotent)`
+          : `Created Evaluation v${res.versionNumber} -> ${res.result.primaryDecision}`
       );
       queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       router.push(`/evaluations/${res.evaluationId}`);
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: Error) => {
+      setPendingEvalKey(null);
+      toast.error(err.message);
+    },
   });
 
   const explainMutation = useMutation({
@@ -126,11 +137,17 @@ export default function EvaluationResultsPage() {
   const createScenarioMutation = useMutation({
     mutationFn: async () => {
       const payload: Record<string, unknown> = {
-        name: customScenario.name,
-        unitPriceMultiplierPct: Number(customScenario.unitPriceMultiplierPct || 0),
-        advancePct: Number(customScenario.advancePct || 0),
-        creditDays: Number(customScenario.creditDays || 0),
+        name: customScenario.name.trim() || "Custom Scenario",
       };
+      if (customScenario.unitPriceMultiplierPct.trim() !== "") {
+        payload.unitPriceMultiplierPct = Number(customScenario.unitPriceMultiplierPct);
+      }
+      if (customScenario.advancePct.trim() !== "") {
+        payload.advancePct = Number(customScenario.advancePct);
+      }
+      if (customScenario.creditDays.trim() !== "") {
+        payload.creditDays = Number(customScenario.creditDays);
+      }
       if (customScenario.revisedCargoReadyDate) {
         payload.revisedCargoReadyDate = customScenario.revisedCargoReadyDate;
       }
@@ -287,6 +304,11 @@ export default function EvaluationResultsPage() {
                 <Badge className="bg-slate-100 text-slate-700 border-slate-200">
                   Version {ev.versionNumber}
                 </Badge>
+                {pricing.withinApprovedTolerance && (
+                  <Badge className="bg-amber-50 text-amber-800 border-amber-300">
+                    Within approved tolerance
+                  </Badge>
+                )}
                 <span className="text-xs text-slate-400">
                   Evaluated {formatDisplayDate(ev.createdAt)}
                 </span>
@@ -317,7 +339,11 @@ export default function EvaluationResultsPage() {
                 variant="outline"
                 size="sm"
                 disabled={reEvaluateMutation.isPending}
-                onClick={() => reEvaluateMutation.mutate(rfq.id)}
+                onClick={() => {
+                  const key = pendingEvalKey ?? crypto.randomUUID();
+                  setPendingEvalKey(key);
+                  reEvaluateMutation.mutate({ rfqId: rfq.id, idempotencyKey: key });
+                }}
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${
@@ -355,12 +381,18 @@ export default function EvaluationResultsPage() {
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-[11px] text-slate-500">Minimum Safe Quote</div>
+            <div className="text-[11px] text-slate-500">
+              Minimum price for target margin
+            </div>
             <div className="mt-1 text-base font-bold text-teal-800 tabular-nums">
-              {formatMoney(pricing.minimumSafeOrderValueOrder, orderCur)}
+              {pricing.minimumSafeOrderValueOrder
+                ? formatMoney(pricing.minimumSafeOrderValueOrder, orderCur)
+                : "Needs Cost / FX"}
             </div>
             <div className="text-[11px] text-slate-400 tabular-nums">
-              {formatMoney(pricing.minimumSafeOrderValueBase, baseCur, { compact: true })}
+              {pricing.minimumSafeOrderValueBase
+                ? formatMoney(pricing.minimumSafeOrderValueBase, baseCur, { compact: true })
+                : "Missing inputs"}
             </div>
           </CardContent>
         </Card>
@@ -385,10 +417,16 @@ export default function EvaluationResultsPage() {
           <CardContent className="p-3.5">
             <div className="text-[11px] text-slate-500">Actual vs Target Margin</div>
             <div className="mt-1 text-base font-bold text-slate-900 tabular-nums">
-              {formatPct(pricing.actualMarginPct)}
+              {pricing.actualMarginPct !== null
+                ? formatPct(pricing.actualMarginPct, 4)
+                : "Awaiting Offer"}
             </div>
             <div className="text-[11px] text-slate-500 tabular-nums">
               Target: {formatPct(pricing.targetMarginPct)}
+              {pricing.effectiveThresholdPct &&
+              pricing.effectiveThresholdPct !== pricing.targetMarginPct
+                ? ` · Floor thresh: ${formatPct(pricing.effectiveThresholdPct)}`
+                : ""}
             </div>
           </CardContent>
         </Card>
@@ -654,10 +692,33 @@ export default function EvaluationResultsPage() {
             {expandedCalc === "pricing" && (
               <div className="border-b border-slate-100 bg-slate-50 px-5 py-3 text-xs text-slate-700 space-y-1">
                 <div>
-                  <strong>Formula:</strong> Margin = (Selling Price − Exporter-Borne Cost) / Selling Price. Minimum Safe Quote = Total Exporter Cost / (1 − Target Margin), rounded upward only if excess fractional digits exist.
+                  <strong>Formula:</strong> Margin = (Selling Price − Exporter-Borne Cost) / Selling Price. Minimum price for target margin = Total Exporter Cost / (1 − Target Margin), rounded upward only if excess fractional digits exist.
                 </div>
                 <div>
                   <strong>Freight Rule:</strong> Responsibility is {rfq.freightDetails?.responsibility ?? "BUYER_PAID"}. Total exporter-borne freight included once: {formatMoney(pricing.totalExporterFreightBase, baseCur)}. Buyer-paid freight excluded: {formatMoney(pricing.totalBuyerPaidFreightBase, baseCur)}.
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                  <div>
+                    <strong>Order concession against target quote:</strong>{" "}
+                    {pricing.orderConcessionBase !== null
+                      ? formatMoney(pricing.orderConcessionBase, baseCur)
+                      : "—"}
+                    {pricing.policySnapshot?.maxOrderConcessionBase
+                      ? ` (Cap: ${formatMoney(pricing.policySnapshot.maxOrderConcessionBase, baseCur)})`
+                      : " (Uncapped)"}
+                  </div>
+                  <div>
+                    <strong>Increase required for approval:</strong>{" "}
+                    {pricing.increaseRequiredForApprovalOrder !== null
+                      ? formatMoney(pricing.increaseRequiredForApprovalOrder, orderCur)
+                      : "—"}
+                  </div>
+                  <div>
+                    <strong>Increase to reach target:</strong>{" "}
+                    {pricing.increaseToReachTargetOrder !== null
+                      ? formatMoney(pricing.increaseToReachTargetOrder, orderCur)
+                      : "—"}
+                  </div>
                 </div>
               </div>
             )}
@@ -1256,10 +1317,11 @@ export default function EvaluationResultsPage() {
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
-                <Label>Price Adjustment (%)</Label>
+                <Label>Price Adjustment (% optional)</Label>
                 <Input
                   type="number"
                   step="0.5"
+                  placeholder="Keep baseline prices"
                   value={customScenario.unitPriceMultiplierPct}
                   onChange={(e) =>
                     setCustomScenario({
@@ -1283,11 +1345,12 @@ export default function EvaluationResultsPage() {
                 />
               </div>
               <div className="space-y-1">
-                <Label>Advance Payment (%)</Label>
+                <Label>Advance Payment (% optional)</Label>
                 <Input
                   type="number"
                   min="0"
                   max="100"
+                  placeholder={`Keep baseline (${cashFlow.advancePct}%)`}
                   value={customScenario.advancePct}
                   onChange={(e) =>
                     setCustomScenario({ ...customScenario, advancePct: e.target.value })
@@ -1295,10 +1358,11 @@ export default function EvaluationResultsPage() {
                 />
               </div>
               <div className="space-y-1">
-                <Label>Balance Credit Days</Label>
+                <Label>Balance Credit Days (optional)</Label>
                 <Input
                   type="number"
                   min="0"
+                  placeholder="Keep baseline schedule"
                   value={customScenario.creditDays}
                   onChange={(e) =>
                     setCustomScenario({ ...customScenario, creditDays: e.target.value })

@@ -5,6 +5,7 @@ import {
   diffCalendarDays,
   isWorkingDay,
   nextWorkingDay,
+  subtractWorkingDays,
   toIsoDate,
   toUtcDate,
   type WeekdayCode,
@@ -18,7 +19,20 @@ import type {
   TimelineSegment,
 } from "@/modules/decisions/types";
 
-function computeDailyGrossEffectiveHours(
+const WHOLE_PIECE_UNITS = new Set([
+  "PCS",
+  "PC",
+  "NOS",
+  "NO",
+  "SET",
+  "SETS",
+  "UNIT",
+  "UNITS",
+  "EA",
+  "EACH",
+]);
+
+function computePerMachineDailyHours(
   resource: ProductionResourceInput,
   date: Date,
   companyHolidays: string[]
@@ -37,24 +51,22 @@ function computeDailyGrossEffectiveHours(
     return new Decimal(0);
   }
 
-  const machineCount = new Decimal(Math.max(1, resource.machineCount));
   const hoursPerShift = new Decimal(resource.workingHoursPerDay);
   const shifts = new Decimal(Math.max(1, resource.shifts));
   const downtimePerMachine = new Decimal(resource.plannedDowntimeHoursPerDay || 0);
   const eff = new Decimal(resource.efficiencyPct || 85).div(100);
 
-  const gross = machineCount
-    .mul(hoursPerShift)
-    .mul(shifts)
-    .minus(downtimePerMachine.mul(machineCount));
-
-  if (gross.lte(0)) return new Decimal(0);
-  return gross.mul(eff);
+  const grossPerMachine = hoursPerShift.mul(shifts).minus(downtimePerMachine);
+  if (grossPerMachine.lte(0)) return new Decimal(0);
+  return grossPerMachine.mul(eff);
 }
 
 /**
  * Deterministic date-based production, material, QA, and packaging scheduling engine.
- * Evaluates hypothetical RFQ load on top of existing confirmed commitments without mutating DB state.
+ * - Computes setups per started batch using adjusted quantity and batch size.
+ * - Respects whole-piece units, resource calendars, separate machines, and existing commitments.
+ * - Tracks intra-day shift finish fractions across sequential operations.
+ * - Subtracts working days accurately for deadline windows.
  */
 export function runProductionAndMaterialSchedule(
   input: EvaluationPipelineInput
@@ -78,11 +90,14 @@ export function runProductionAndMaterialSchedule(
   // 1. Material Availability Assessment
   let materialStatus: AssessmentStatus = "PASS";
   let latestMaterialReadyUtc = confirmUtc;
+  let bindingMaterialName: string | null = null;
   const materialAssessments: ProductionScheduleOutput["materialAssessments"] = [];
+  const materialCoverageMode: "EXPLICIT_CONFIRMED" | "UNREVIEWED_ASSUMED" =
+    input.materials.length > 0 ? "EXPLICIT_CONFIRMED" : "UNREVIEWED_ASSUMED";
 
   if (input.materials.length === 0) {
     warnings.push(
-      "No explicit raw material requirement rows entered; assuming standard material availability on order confirmation."
+      "Material requirements were not explicitly entered (unreviewed); assuming standard stock availability on order confirmation."
     );
   } else {
     for (const mat of input.materials) {
@@ -98,7 +113,7 @@ export function runProductionAndMaterialSchedule(
           shortfallQty: "0",
           readyDate: orderConfirmDate,
           status: "PASS",
-          note: "Sufficient stock available in inventory.",
+          note: "Confirmed stock available in inventory.",
         });
       } else {
         let readyUtc: Date | null = null;
@@ -112,7 +127,7 @@ export function runProductionAndMaterialSchedule(
         } else {
           materialStatus = "MISSING";
           missingItems.push(
-            `Material "${mat.materialName}" has a shortfall of ${shortfall.toString()} ${mat.unit} without an arrival date or procurement lead time.`
+            `Material "${mat.materialName}" has a known shortfall of ${shortfall.toString()} ${mat.unit} without an arrival date or procurement lead time.`
           );
           materialAssessments.push({
             materialName: mat.materialName,
@@ -128,6 +143,7 @@ export function runProductionAndMaterialSchedule(
 
         if (readyUtc.getTime() > latestMaterialReadyUtc.getTime()) {
           latestMaterialReadyUtc = readyUtc;
+          bindingMaterialName = mat.materialName;
         }
         materialAssessments.push({
           materialName: mat.materialName,
@@ -144,37 +160,51 @@ export function runProductionAndMaterialSchedule(
 
   const materialReadyDate =
     materialStatus === "MISSING" ? null : toIsoDate(latestMaterialReadyUtc);
+  const materialDelayDays = Math.max(
+    0,
+    diffCalendarDays(latestMaterialReadyUtc, confirmUtc)
+  );
 
-  // 2. Build Resource Capacity Map over Planning Horizon [confirmUtc, confirmUtc + horizonDays]
+  // 2. Build Per-Machine Capacity Map over Planning Horizon [confirmUtc, confirmUtc + horizonDays]
   const resourceMap = new Map<string, ProductionResourceInput>();
   for (const r of input.resources) {
     resourceMap.set(r.id, r);
   }
 
-  // Remaining available hours per resource per ISO date
-  const dailyAvailable = new Map<string, Map<string, Decimal>>();
-  const dailyCommitted = new Map<string, Map<string, Decimal>>();
+  // Per resource -> per ISO date -> array of remaining hours per separate machine [m0, m1, ...]
+  const machineAvail = new Map<string, Map<string, Decimal[]>>();
+  const dailyGrossTotal = new Map<string, Map<string, Decimal>>();
+  const dailyCommittedTotal = new Map<string, Map<string, Decimal>>();
 
   for (const r of input.resources) {
-    const availMap = new Map<string, Decimal>();
-    const commMap = new Map<string, Decimal>();
+    const mCount = Math.max(1, r.machineCount);
+    const availByDay = new Map<string, Decimal[]>();
+    const grossByDay = new Map<string, Decimal>();
+    const commByDay = new Map<string, Decimal>();
+
     for (let d = 0; d <= horizonDays; d++) {
       const dayUtc = addCalendarDays(confirmUtc, d);
       const iso = toIsoDate(dayUtc);
-      const cap = computeDailyGrossEffectiveHours(r, dayUtc, companyHolidays);
-      availMap.set(iso, cap);
-      commMap.set(iso, new Decimal(0));
+      const perMachine = computePerMachineDailyHours(r, dayUtc, companyHolidays);
+      availByDay.set(
+        iso,
+        Array.from({ length: mCount }, () => perMachine)
+      );
+      grossByDay.set(iso, perMachine.mul(mCount));
+      commByDay.set(iso, new Decimal(0));
     }
-    dailyAvailable.set(r.id, availMap);
-    dailyCommitted.set(r.id, commMap);
+
+    machineAvail.set(r.id, availByDay);
+    dailyGrossTotal.set(r.id, grossByDay);
+    dailyCommittedTotal.set(r.id, commByDay);
   }
 
-  // Deduct existing confirmed commitments
+  // Deduct existing confirmed commitments sequentially across available machine slots on each day
   for (const comm of input.commitments) {
     if (comm.status !== "CONFIRMED") continue;
-    const availMap = dailyAvailable.get(comm.resourceId);
-    const commMap = dailyCommitted.get(comm.resourceId);
-    if (!availMap || !commMap) continue;
+    const availByDay = machineAvail.get(comm.resourceId);
+    const commByDay = dailyCommittedTotal.get(comm.resourceId);
+    if (!availByDay || !commByDay) continue;
 
     let remainingTotal = new Decimal(comm.committedHoursTotal);
     const perDayCap = new Decimal(comm.committedHoursPerDay);
@@ -187,19 +217,37 @@ export function runProductionAndMaterialSchedule(
         continue;
       }
       const iso = toIsoDate(dayUtc);
-      const avail = availMap.get(iso) ?? new Decimal(0);
-      if (avail.lte(0)) continue;
+      const slots = availByDay.get(iso);
+      if (!slots) continue;
 
-      const deduct = Decimal.min(avail, perDayCap, remainingTotal);
-      availMap.set(iso, avail.minus(deduct));
-      commMap.set(iso, (commMap.get(iso) ?? new Decimal(0)).plus(deduct));
-      remainingTotal = remainingTotal.minus(deduct);
+      let dayBudget = Decimal.min(perDayCap, remainingTotal);
+      let deductedDay = new Decimal(0);
+
+      for (let m = 0; m < slots.length && dayBudget.gt(0); m++) {
+        const cap = slots[m]!;
+        if (cap.lte(0)) continue;
+        const take = Decimal.min(cap, dayBudget);
+        slots[m] = cap.minus(take);
+        dayBudget = dayBudget.minus(take);
+        remainingTotal = remainingTotal.minus(take);
+        deductedDay = deductedDay.plus(take);
+      }
+
+      if (deductedDay.gt(0)) {
+        commByDay.set(iso, (commByDay.get(iso) ?? new Decimal(0)).plus(deductedDay));
+      }
     }
   }
 
-  // 3. Validate operations across all line items
+  // 3. Validate operations & batch sizes across all line items
   let hasMissingRouting = false;
   for (const line of input.lineItems) {
+    if (line.typicalBatchSize <= 0) {
+      hasMissingRouting = true;
+      missingItems.push(
+        `Product "${line.productName}" must have a positive typical batch size to calculate setups.`
+      );
+    }
     if (line.operations.length === 0) {
       hasMissingRouting = true;
       missingItems.push(
@@ -222,8 +270,10 @@ export function runProductionAndMaterialSchedule(
       productionStatus: hasMissingRouting ? "MISSING" : "PASS",
       materialStatus,
       deadlineStatus: "MISSING",
+      materialCoverageMode,
       orderConfirmDate,
       materialReadyDate,
+      materialDelayDays,
       earliestProductionStartDate: null,
       productionCompletionDate: null,
       qaCompletionDate: null,
@@ -236,6 +286,7 @@ export function runProductionAndMaterialSchedule(
       overallUtilizationPct: "0.00",
       bottleneckResourceId: null,
       bottleneckResourceName: null,
+      bindingMaterialName,
       capacityShortageHours: "0.00",
       resourceBreakdown: [],
       materialAssessments,
@@ -245,14 +296,13 @@ export function runProductionAndMaterialSchedule(
     };
   }
 
-  // 4. Deterministic Sequential Operation Scheduling
+  // 4. Deterministic Sequential Operation Scheduling with Batch Setups & Intra-Day Handoff
   const earliestPossibleStartUtc = nextWorkingDay(
     latestMaterialReadyUtc,
     companyWorkingDays,
     companyHolidays
   );
 
-  // Track metrics per resource used by this RFQ
   const rfqHoursByResource = new Map<string, Decimal>();
   const startByResource = new Map<string, Date>();
   const endByResource = new Map<string, Date>();
@@ -270,14 +320,23 @@ export function runProductionAndMaterialSchedule(
     if (scrapPct.lt(0) || scrapPct.gte(100)) {
       throw new Error(`Invalid scrap percentage for ${line.productName}`);
     }
-    const adjustedQty = baseQty.div(new Decimal(1).minus(scrapPct.div(100)));
+    const rawAdjustedQty = baseQty.div(new Decimal(1).minus(scrapPct.div(100)));
+    const isWholePiece = WHOLE_PIECE_UNITS.has(line.unit.trim().toUpperCase());
+    const adjustedQty = isWholePiece ? rawAdjustedQty.ceil() : rawAdjustedQty;
+
+    const batchSize = new Decimal(Math.max(1, line.typicalBatchSize));
+    const batchesStarted = adjustedQty.div(batchSize).ceil();
+    const isSingleIndivisibleLot = adjustedQty.lte(1) || batchesStarted.eq(1);
+
     const ops = [...line.operations].sort((a, b) => a.sequence - b.sequence);
 
+    // Track cursor day + consumed shift fraction [0..1] on cursor day for sequential handoff
     let lineCursorUtc = earliestPossibleStartUtc;
+    let cursorUsedFraction = new Decimal(0);
 
     for (const op of ops) {
       const procHours = adjustedQty.mul(new Decimal(op.cycleTimeMinutes)).div(60);
-      const setupHours = new Decimal(op.setupTimeMinutes).div(60);
+      const setupHours = batchesStarted.mul(new Decimal(op.setupTimeMinutes)).div(60);
       const opRequiredHours = procHours.plus(setupHours);
       totalRequiredHours = totalRequiredHours.plus(opRequiredHours);
 
@@ -286,8 +345,9 @@ export function runProductionAndMaterialSchedule(
         (rfqHoursByResource.get(op.resourceId) ?? new Decimal(0)).plus(opRequiredHours)
       );
 
-      const availMap = dailyAvailable.get(op.resourceId);
-      if (!availMap) {
+      const res = resourceMap.get(op.resourceId);
+      const availByDay = machineAvail.get(op.resourceId);
+      if (!res || !availByDay) {
         horizonExceeded = true;
         continue;
       }
@@ -295,21 +355,75 @@ export function runProductionAndMaterialSchedule(
       let remainingOpHours = opRequiredHours;
       let opStartUtc: Date | null = null;
       let opEndUtc: Date | null = null;
+      let opEndFraction = new Decimal(1);
 
-      let dayOffset = diffCalendarDays(lineCursorUtc, confirmUtc);
-      if (dayOffset < 0) dayOffset = 0;
+      const dayOffset = Math.max(0, diffCalendarDays(lineCursorUtc, confirmUtc));
 
       for (let d = dayOffset; d <= horizonDays && remainingOpHours.gt(0); d++) {
         const dayUtc = addCalendarDays(confirmUtc, d);
         const iso = toIsoDate(dayUtc);
-        const avail = availMap.get(iso) ?? new Decimal(0);
-        if (avail.lte(0)) continue;
+        const slots = availByDay.get(iso);
+        if (!slots || slots.length === 0) continue;
 
-        if (!opStartUtc) opStartUtc = dayUtc;
-        const used = Decimal.min(avail, remainingOpHours);
-        availMap.set(iso, avail.minus(used));
-        remainingOpHours = remainingOpHours.minus(used);
-        opEndUtc = dayUtc;
+        const fullShiftHoursPerMachine = computePerMachineDailyHours(
+          res,
+          dayUtc,
+          companyHolidays
+        );
+        if (fullShiftHoursPerMachine.lte(0)) continue;
+
+        // If on predecessor's finish day, successor cannot consume before predecessor's finish fraction
+        const startFracOnDay =
+          d === dayOffset ? cursorUsedFraction : new Decimal(0);
+        const maxRemainingShiftRatio = Decimal.max(
+          new Decimal(0),
+          new Decimal(1).minus(startFracOnDay)
+        );
+        if (maxRemainingShiftRatio.lte(0)) continue;
+
+        const maxHoursPerMachineAfterHandoff = fullShiftHoursPerMachine.mul(
+          maxRemainingShiftRatio
+        );
+
+        // An indivisible single piece/lot can run on at most ONE machine at a time;
+        // multiple batches can utilize available parallel machines concurrently.
+        const maxMachinesForOp = isSingleIndivisibleLot
+          ? 1
+          : Math.min(slots.length, batchesStarted.toNumber());
+
+        let machinesUsedToday = 0;
+        let maxFracUsedToday = startFracOnDay;
+
+        // Sort or iterate machines with highest remaining hours first to minimize fragmentation
+        const machineIndices = slots
+          .map((hrs, idx) => ({ idx, hrs }))
+          .sort((a, b) => b.hrs.cmp(a.hrs));
+
+        for (const { idx } of machineIndices) {
+          if (machinesUsedToday >= maxMachinesForOp || remainingOpHours.lte(0)) break;
+          const slotCap = slots[idx]!;
+          if (slotCap.lte(0)) continue;
+
+          const usableOnSlot = Decimal.min(slotCap, maxHoursPerMachineAfterHandoff);
+          if (usableOnSlot.lte(0)) continue;
+
+          if (!opStartUtc) opStartUtc = dayUtc;
+          const used = Decimal.min(usableOnSlot, remainingOpHours);
+          slots[idx] = slotCap.minus(used);
+          remainingOpHours = remainingOpHours.minus(used);
+          opEndUtc = dayUtc;
+          machinesUsedToday++;
+
+          const fracAdded = used.div(fullShiftHoursPerMachine);
+          const fracEnd = Decimal.min(new Decimal(1), startFracOnDay.plus(fracAdded));
+          if (fracEnd.gt(maxFracUsedToday)) {
+            maxFracUsedToday = fracEnd;
+          }
+        }
+
+        if (remainingOpHours.lte(new Decimal("0.0001"))) {
+          opEndFraction = maxFracUsedToday;
+        }
       }
 
       if (remainingOpHours.gt(new Decimal("0.001"))) {
@@ -334,8 +448,19 @@ export function runProductionAndMaterialSchedule(
         if (!overallProdEndUtc || opEndUtc.getTime() > overallProdEndUtc.getTime()) {
           overallProdEndUtc = opEndUtc;
         }
-        // Next operation in sequence starts on same day if capacity remains, or next working day
-        lineCursorUtc = opEndUtc;
+
+        // Handoff to next operation: if current shift is exhausted (fraction >= 1), move to next working day
+        if (opEndFraction.gte(new Decimal("0.9999"))) {
+          lineCursorUtc = nextWorkingDay(
+            addCalendarDays(opEndUtc, 1),
+            companyWorkingDays,
+            companyHolidays
+          );
+          cursorUsedFraction = new Decimal(0);
+        } else {
+          lineCursorUtc = opEndUtc;
+          cursorUsedFraction = opEndFraction;
+        }
       }
     }
   }
@@ -345,8 +470,10 @@ export function runProductionAndMaterialSchedule(
       productionStatus: "FAIL",
       materialStatus,
       deadlineStatus: "FAIL",
+      materialCoverageMode,
       orderConfirmDate,
       materialReadyDate,
+      materialDelayDays,
       earliestProductionStartDate: overallStartUtc ? toIsoDate(overallStartUtc) : null,
       productionCompletionDate: null,
       qaCompletionDate: null,
@@ -359,6 +486,7 @@ export function runProductionAndMaterialSchedule(
       overallUtilizationPct: "100.00",
       bottleneckResourceId: null,
       bottleneckResourceName: "Planning Horizon Exceeded",
+      bindingMaterialName,
       capacityShortageHours: totalRequiredHours.toFixed(2),
       resourceBreakdown: [],
       materialAssessments,
@@ -401,13 +529,19 @@ export function runProductionAndMaterialSchedule(
 
   const delayDays = diffCalendarDays(feasibleCargoUtc, requestedUtc);
 
-  // 6. Resource Utilization & Bottleneck Breakdown inside Requested Window [earliestStart, requestedProdDeadline]
-  const requestedProdCutoffUtc = addWorkingDays(
-    requestedUtc,
-    -(qaDays + packagingDays + bufferDays),
-    companyWorkingDays,
-    companyHolidays
-  );
+  // 6. Resource Utilization & Bottleneck Breakdown inside Requested Window
+  // Subtract QA + Packaging + Buffer working days from requested cargo-ready date properly!
+  const postProdDays = qaDays + packagingDays + bufferDays;
+  const requestedProdCutoffUtc =
+    postProdDays > 0
+      ? subtractWorkingDays(
+          requestedUtc,
+          postProdDays,
+          companyWorkingDays,
+          companyHolidays
+        )
+      : requestedUtc;
+
   const windowEndUtc =
     requestedProdCutoffUtc.getTime() >= earliestPossibleStartUtc.getTime()
       ? requestedProdCutoffUtc
@@ -418,30 +552,62 @@ export function runProductionAndMaterialSchedule(
   let maxDelayOrUtilScore = new Decimal(-1);
   let totalAvailableInWindow = new Decimal(0);
   let totalShortageHours = new Decimal(0);
+  let totalIntrinsicShortageHours = new Decimal(0);
 
   const resourceBreakdown: ResourceScheduleBreakdown[] = [];
 
   for (const [resId, reqHrs] of rfqHoursByResource.entries()) {
     const res = resourceMap.get(resId)!;
-    const commMap = dailyCommitted.get(resId)!;
+    const grossMap = dailyGrossTotal.get(resId)!;
+    const commMap = dailyCommittedTotal.get(resId)!;
 
     let netAvailInWindow = new Decimal(0);
+    let netAvailFromConfirm = new Decimal(0);
     let commInWindow = new Decimal(0);
-    const startIdx = Math.max(0, diffCalendarDays(earliestPossibleStartUtc, confirmUtc));
-    const endIdx = Math.max(startIdx, diffCalendarDays(windowEndUtc, confirmUtc));
 
-    for (let d = startIdx; d <= endIdx && d <= horizonDays; d++) {
-      const dayUtc = addCalendarDays(confirmUtc, d);
-      const iso = toIsoDate(dayUtc);
-      const gross = computeDailyGrossEffectiveHours(res, dayUtc, companyHolidays);
-      const comm = commMap.get(iso) ?? new Decimal(0);
-      commInWindow = commInWindow.plus(comm);
-      netAvailInWindow = netAvailInWindow.plus(Decimal.max(new Decimal(0), gross.minus(comm)));
+    // Total capacity from order confirmation through cutoff (ignoring material wait)
+    if (requestedProdCutoffUtc.getTime() >= confirmUtc.getTime()) {
+      const endFromConfirmIdx = Math.max(
+        0,
+        diffCalendarDays(requestedProdCutoffUtc, confirmUtc)
+      );
+      for (let d = 0; d <= endFromConfirmIdx && d <= horizonDays; d++) {
+        const dayUtc = addCalendarDays(confirmUtc, d);
+        const iso = toIsoDate(dayUtc);
+        const gross = grossMap.get(iso) ?? new Decimal(0);
+        const comm = commMap.get(iso) ?? new Decimal(0);
+        netAvailFromConfirm = netAvailFromConfirm.plus(
+          Decimal.max(new Decimal(0), gross.minus(comm))
+        );
+      }
+    }
+
+    // If requestedProdCutoffUtc < earliestPossibleStartUtc (e.g. material arrived after requested prod cutoff),
+    // available production hours BEFORE the deadline inside the material-ready window are 0!
+    if (requestedProdCutoffUtc.getTime() >= earliestPossibleStartUtc.getTime()) {
+      const startIdx = Math.max(0, diffCalendarDays(earliestPossibleStartUtc, confirmUtc));
+      const endIdx = Math.max(startIdx, diffCalendarDays(windowEndUtc, confirmUtc));
+
+      for (let d = startIdx; d <= endIdx && d <= horizonDays; d++) {
+        const dayUtc = addCalendarDays(confirmUtc, d);
+        const iso = toIsoDate(dayUtc);
+        const gross = grossMap.get(iso) ?? new Decimal(0);
+        const comm = commMap.get(iso) ?? new Decimal(0);
+        commInWindow = commInWindow.plus(comm);
+        netAvailInWindow = netAvailInWindow.plus(
+          Decimal.max(new Decimal(0), gross.minus(comm))
+        );
+      }
     }
 
     totalAvailableInWindow = totalAvailableInWindow.plus(netAvailInWindow);
     const shortage = Decimal.max(new Decimal(0), reqHrs.minus(netAvailInWindow));
+    const intrinsicShortage = Decimal.max(
+      new Decimal(0),
+      reqHrs.minus(netAvailFromConfirm)
+    );
     totalShortageHours = totalShortageHours.plus(shortage);
+    totalIntrinsicShortageHours = totalIntrinsicShortageHours.plus(intrinsicShortage);
 
     const utilPct = netAvailInWindow.gt(0)
       ? reqHrs.div(netAvailInWindow).mul(100)
@@ -488,7 +654,6 @@ export function runProductionAndMaterialSchedule(
     ? totalRequiredHours.div(totalAvailableInWindow).mul(100)
     : new Decimal(100);
 
-  // Build visual timeline segments
   const timeline: TimelineSegment[] = [];
   if (
     materialReadyDate &&
@@ -541,8 +706,10 @@ export function runProductionAndMaterialSchedule(
     productionStatus: productionPasses ? "PASS" : "FAIL",
     materialStatus,
     deadlineStatus: deadlinePasses ? "PASS" : "FAIL",
+    materialCoverageMode,
     orderConfirmDate,
     materialReadyDate,
+    materialDelayDays,
     earliestProductionStartDate: toIsoDate(overallStartUtc),
     productionCompletionDate: toIsoDate(overallProdEndUtc),
     qaCompletionDate: toIsoDate(qaEndUtc),
@@ -555,7 +722,9 @@ export function runProductionAndMaterialSchedule(
     overallUtilizationPct: overallUtil.toFixed(1),
     bottleneckResourceId,
     bottleneckResourceName,
+    bindingMaterialName,
     capacityShortageHours: totalShortageHours.toFixed(2),
+    intrinsicCapacityShortageHours: totalIntrinsicShortageHours.toFixed(2),
     resourceBreakdown,
     materialAssessments,
     timeline,

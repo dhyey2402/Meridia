@@ -23,8 +23,6 @@ export async function GET(
     const evaluation = await prisma.evaluation.findFirst({
       where: { id, companyId: session.companyId },
       include: {
-        company: true,
-        rfq: true,
         snapshot: true,
         reasons: true,
         scenarios: { orderBy: { createdAt: "asc" } },
@@ -44,29 +42,126 @@ export async function GET(
     const cashFlowSnap = evaluation.snapshot
       .cashFlowSnapshotJson as unknown as CashFlowOutput;
 
+    const inputSnap = (evaluation.snapshot.inputSnapshotJson ?? null) as {
+      rfqNumber?: string;
+      buyerName?: string;
+      buyerCountry?: string;
+      rfqDate?: string;
+      orderCurrency?: CurrencyCode;
+      requestedCargoReadyDate?: string;
+      freight?: { incotermReference?: string | null };
+    } | null;
+
+    const companySnap = (evaluation.snapshot.companySnapshotJson ?? null) as {
+      name: string;
+      registeredName: string;
+      city: string;
+      state: string;
+      country: string;
+      gstin: string | null;
+      iec: string | null;
+      email: string;
+      phone: string;
+    } | null;
+
+    const rfqSnap = (evaluation.snapshot.rfqMetadataSnapshotJson ?? null) as {
+      rfqNumber: string;
+      buyerName: string;
+      buyerCountry: string;
+      buyerReference: string | null;
+      rfqDate: string;
+      destinationPort: string | null;
+      orderCurrency: CurrencyCode;
+      requestedCargoReadyDate: string;
+      incoterm: string | null;
+    } | null;
+
+    const scenariosSnap = evaluation.snapshot.scenariosSnapshotJson as Array<{
+      name: string;
+      primaryDecision: typeof evaluation.primaryDecision;
+      totalOrderValueBase: string | null;
+      actualMarginPct: string | null;
+      feasibleCargoReadyDate: string | null;
+      peakCashRequirementBase: string | null;
+      fundingGapBase: string | null;
+      isFeasible: boolean;
+    }> | null;
+
+    const resolvedCompany = companySnap ?? {
+      name: "Legacy Snapshot (Company Details Unavailable)",
+      registeredName: "Not captured in legacy snapshot",
+      city: "Not captured",
+      state: "Not captured",
+      country: "Not captured",
+      gstin: null,
+      iec: null,
+      email: "Not captured in legacy snapshot",
+      phone: "Not captured",
+    };
+
+    const resolvedRfq = {
+      rfqNumber: rfqSnap?.rfqNumber ?? inputSnap?.rfqNumber ?? "LEGACY-RFQ",
+      buyerName:
+        rfqSnap?.buyerName ??
+        inputSnap?.buyerName ??
+        "Not captured in legacy snapshot",
+      buyerCountry:
+        rfqSnap?.buyerCountry ??
+        inputSnap?.buyerCountry ??
+        "Not captured in legacy snapshot",
+      buyerReference: rfqSnap
+        ? rfqSnap.buyerReference
+        : "Not captured in legacy snapshot",
+      rfqDate: new Date(
+        `${rfqSnap?.rfqDate ?? inputSnap?.rfqDate ?? evaluation.createdAt.toISOString().slice(0, 10)}T00:00:00.000Z`
+      ),
+      destinationPort: rfqSnap
+        ? rfqSnap.destinationPort
+        : "Not captured in legacy snapshot",
+      orderCurrency: (rfqSnap?.orderCurrency ??
+        inputSnap?.orderCurrency ??
+        calcSnap.pricing.orderCurrency) as CurrencyCode,
+      requestedCargoReadyDate: new Date(
+        `${
+          rfqSnap?.requestedCargoReadyDate ??
+          inputSnap?.requestedCargoReadyDate ??
+          evaluation.requestedCargoReadyDate.toISOString().slice(0, 10)
+        }T00:00:00.000Z`
+      ),
+      incoterm: rfqSnap
+        ? rfqSnap.incoterm
+        : inputSnap?.freight?.incotermReference ?? "Not captured in legacy snapshot",
+    };
+
+    const resolvedScenarios = scenariosSnap
+      ? scenariosSnap.map((sc) => ({
+          name: sc.name,
+          primaryDecision: sc.primaryDecision,
+          totalOrderValueBase: sc.totalOrderValueBase,
+          actualMarginPct: sc.actualMarginPct,
+          feasibleCargoReadyDate: sc.feasibleCargoReadyDate
+            ? new Date(`${sc.feasibleCargoReadyDate}T00:00:00.000Z`)
+            : null,
+          peakCashRequirementBase: sc.peakCashRequirementBase,
+          fundingGapBase: sc.fundingGapBase,
+          isFeasible: sc.isFeasible,
+        }))
+      : evaluation.scenarios
+          .filter((sc) => sc.scenarioType !== "CUSTOM")
+          .map((sc) => ({
+            name: sc.name,
+            primaryDecision: sc.primaryDecision,
+            totalOrderValueBase: sc.totalOrderValueBase?.toString() ?? null,
+            actualMarginPct: sc.actualMarginPct?.toString() ?? null,
+            feasibleCargoReadyDate: sc.feasibleCargoReadyDate,
+            peakCashRequirementBase: sc.peakCashRequirementBase?.toString() ?? null,
+            fundingGapBase: sc.fundingGapBase?.toString() ?? null,
+            isFeasible: sc.isFeasible,
+          }));
+
     const pdfBuffer = await generateEvaluationPdfBuffer({
-      company: {
-        name: evaluation.company.name,
-        registeredName: evaluation.company.registeredName,
-        city: evaluation.company.city,
-        state: evaluation.company.state,
-        country: evaluation.company.country,
-        gstin: evaluation.company.gstin,
-        iec: evaluation.company.iec,
-        email: evaluation.company.email,
-        phone: evaluation.company.phone,
-      },
-      rfq: {
-        rfqNumber: evaluation.rfq.rfqNumber,
-        buyerName: evaluation.rfq.buyerName,
-        buyerCountry: evaluation.rfq.buyerCountry,
-        buyerReference: evaluation.rfq.buyerReference,
-        rfqDate: evaluation.rfq.rfqDate,
-        destinationPort: evaluation.rfq.destinationPort,
-        orderCurrency: evaluation.rfq.orderCurrency as CurrencyCode,
-        requestedCargoReadyDate: evaluation.rfq.requestedCargoReadyDate,
-        incoterm: evaluation.rfq.incoterm,
-      },
+      company: resolvedCompany,
+      rfq: resolvedRfq,
       evaluation: {
         id: evaluation.id,
         versionNumber: evaluation.versionNumber,
@@ -93,19 +188,10 @@ export async function GET(
         title: r.title,
         explanation: r.explanation,
       })),
-      scenarios: evaluation.scenarios.map((sc) => ({
-        name: sc.name,
-        primaryDecision: sc.primaryDecision,
-        totalOrderValueBase: sc.totalOrderValueBase?.toString() ?? null,
-        actualMarginPct: sc.actualMarginPct?.toString() ?? null,
-        feasibleCargoReadyDate: sc.feasibleCargoReadyDate,
-        peakCashRequirementBase: sc.peakCashRequirementBase?.toString() ?? null,
-        fundingGapBase: sc.fundingGapBase?.toString() ?? null,
-        isFeasible: sc.isFeasible,
-      })),
+      scenarios: resolvedScenarios,
     });
 
-    const filename = `Meridia_${evaluation.rfq.rfqNumber}_v${evaluation.versionNumber}.pdf`;
+    const filename = `Meridia_${resolvedRfq.rfqNumber}_v${evaluation.versionNumber}.pdf`;
 
     const disposition = isInline ? "inline" : "attachment";
 

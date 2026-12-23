@@ -5,14 +5,20 @@ import {
   roundMoney,
 } from "@/lib/currency/decimal";
 import type {
+  AppliedRateSnapshot,
   EvaluationPipelineInput,
   LineCostResolution,
   LinePricingResult,
+  MarginOutcome,
   PricingEngineOutput,
+  PricingPolicySnapshot,
 } from "@/modules/decisions/types";
 import { resolveLineManufacturingCost } from "@/modules/historical-costs/cost-engine";
 import { evaluateFreightExpenses } from "@/modules/freight/freight-engine";
-import { resolveExchangeRate } from "@/modules/pricing/currency-engine";
+import {
+  resolveExchangeRate,
+  toAppliedRateSnapshot,
+} from "@/modules/pricing/currency-engine";
 
 /**
  * Pure Function 1: Validates target margin and computes minimum safe selling price:
@@ -71,7 +77,7 @@ export function calculateRequiredPriceAdjustment(
   return {
     increaseAmount,
     increasePct,
-    isBelowMinimum: increaseAmount.gt(new Decimal("0.000001")),
+    isBelowMinimum: increaseAmount.gt(0),
   };
 }
 
@@ -93,7 +99,6 @@ export function allocateSharedOrderCost(
 
   for (let i = 0; i < weights.length; i++) {
     if (i === weights.length - 1) {
-      // Preserve exact sum on last line
       allocations.push(totalSharedCost.minus(runningAllocated));
     } else {
       const ratio = sumWeights.gt(0)
@@ -107,42 +112,87 @@ export function allocateSharedOrderCost(
   return allocations;
 }
 
+export function validatePricingPolicy(input: EvaluationPipelineInput): PricingPolicySnapshot {
+  const floor = new Decimal(input.rules.minAcceptableMargin ?? "0");
+  const effectiveTarget = new Decimal(
+    input.targetMarginOverride ?? input.rules.defaultTargetMargin
+  );
+  const tolerance = new Decimal(input.rules.marginTolerance ?? "0");
+  const capStr = input.rules.maxOrderConcessionBase;
+  const maxCap =
+    capStr !== null && capStr !== undefined && capStr !== ""
+      ? new Decimal(capStr)
+      : null;
+
+  let policyError: string | undefined;
+
+  if (!floor.isFinite() || floor.lt(0) || floor.gte(1)) {
+    policyError = "Company floor margin must be between 0% inclusive and 100% exclusive.";
+  } else if (!effectiveTarget.isFinite() || effectiveTarget.lt(0) || effectiveTarget.gte(1)) {
+    policyError = "Effective target margin must be between 0% inclusive and 100% exclusive.";
+  } else if (effectiveTarget.lt(floor)) {
+    policyError = `Effective target margin (${effectiveTarget.mul(100).toFixed(2)}%) cannot be lower than the company floor margin (${floor.mul(100).toFixed(2)}%).`;
+  } else if (!tolerance.isFinite() || tolerance.lt(0) || tolerance.gt(1)) {
+    policyError = "Margin tolerance must be between 0 and 100 percentage points.";
+  } else if (maxCap !== null && (!maxCap.isFinite() || maxCap.lt(0))) {
+    policyError = "Maximum order concession cap must be non-negative.";
+  }
+
+  const effectiveThreshold = Decimal.max(
+    floor,
+    effectiveTarget.minus(tolerance)
+  );
+
+  return {
+    effectiveTargetMargin: effectiveTarget.toFixed(4),
+    companyFloorMargin: floor.toFixed(4),
+    marginTolerance: tolerance.toFixed(4),
+    effectiveThresholdMargin: effectiveThreshold.toFixed(4),
+    maxOrderConcessionBase: maxCap !== null ? maxCap.toFixed(2) : null,
+    policyValid: !policyError,
+    policyError,
+  };
+}
+
 /**
  * Complete Pricing Engine orchestration for single-line and multi-line RFQs.
  */
 export function runPricingEngine(input: EvaluationPipelineInput): {
   pricing: PricingEngineOutput;
-  appliedRates: Array<{
-    pair: string;
-    rate: string;
-    effectiveDate: string;
-    isInverse: boolean;
-  }>;
+  appliedRates: AppliedRateSnapshot[];
   freightResult: ReturnType<typeof evaluateFreightExpenses>;
 } {
   const baseCurrency = input.rules.baseCurrency;
   const orderCurrency = input.orderCurrency;
-  const targetMargin = new Decimal(
-    input.targetMarginOverride ?? input.rules.defaultTargetMargin
-  );
-  if (targetMargin.lt(0) || targetMargin.gte(1)) {
-    throw new Error("Target margin must be between 0% inclusive and 100% exclusive.");
-  }
+  const policySnapshot = validatePricingPolicy(input);
+  const effectiveTarget = new Decimal(policySnapshot.effectiveTargetMargin);
+  const floor = new Decimal(policySnapshot.companyFloorMargin);
+  const effectiveThreshold = new Decimal(policySnapshot.effectiveThresholdMargin);
+  const maxCapBase =
+    policySnapshot.maxOrderConcessionBase !== null
+      ? new Decimal(policySnapshot.maxOrderConcessionBase)
+      : null;
 
   const missingItems: string[] = [];
   const warnings: string[] = [];
-  const appliedRates: Array<{
-    pair: string;
-    rate: string;
-    effectiveDate: string;
-    isInverse: boolean;
-  }> = [];
+  const appliedRates: AppliedRateSnapshot[] = [];
+
+  if (!policySnapshot.policyValid && policySnapshot.policyError) {
+    missingItems.push(policySnapshot.policyError);
+  }
 
   if (input.lineItems.length === 0) {
+    missingItems.push("At least one product line item is required for pricing.");
+  }
+
+  if (!policySnapshot.policyValid || input.lineItems.length === 0) {
     return {
       pricing: {
         status: "MISSING",
-        targetMarginPct: targetMargin.toFixed(4),
+        marginOutcome: policySnapshot.policyValid ? "MISSING" : "INVALID_POLICY",
+        policySnapshot,
+        targetMarginPct: effectiveTarget.toFixed(4),
+        effectiveThresholdPct: effectiveThreshold.toFixed(4),
         orderCurrency,
         baseCurrency,
         fxRateOrderToBase: null,
@@ -157,12 +207,19 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
         offeredOrderValueOrder: null,
         estimatedProfitBase: null,
         actualMarginPct: null,
+        orderConcessionOrder: null,
+        orderConcessionBase: null,
+        increaseRequiredForApprovalOrder: null,
+        increaseRequiredForApprovalBase: null,
+        increaseToReachTargetOrder: null,
+        increaseToReachTargetBase: null,
         requiredIncreaseBase: null,
         requiredIncreaseOrder: null,
         requiredIncreasePct: null,
+        withinApprovedTolerance: false,
         lineResults: [],
         costResolutions: [],
-        missingItems: ["At least one product line item is required for pricing."],
+        missingItems,
         warnings,
       },
       appliedRates,
@@ -172,12 +229,13 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
         buyerPaidTotalFreightBase: new Decimal(0),
         expenses: [],
         missingItems: [],
+        warnings: [],
         appliedRates: [],
       },
     };
   }
 
-  // FX rate between Order Currency and Base Currency
+  // FX rate between Order Currency and Base Currency effective as of evaluationReferenceDate
   const fxOrderToBase = resolveExchangeRate(
     orderCurrency,
     baseCurrency,
@@ -188,20 +246,21 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
 
   if (!fxOrderToBase.found || !fxOrderToBase.rate) {
     missingItems.push(
-      `Missing exchange rate for ${orderCurrency} -> ${baseCurrency}. Configure rate in Company Settings.`
+      `Missing exchange rate for ${orderCurrency} -> ${baseCurrency} effective on or before ${input.evaluationReferenceDate}. Configure rate in Company Settings.`
     );
   } else {
-    if (orderCurrency !== baseCurrency && fxOrderToBase.effectiveDate) {
-      appliedRates.push({
-        pair: fxOrderToBase.pair,
-        rate: fxOrderToBase.rate.toFixed(6),
-        effectiveDate: fxOrderToBase.effectiveDate,
-        isInverse: fxOrderToBase.isInverse,
-      });
+    if (orderCurrency !== baseCurrency) {
+      const snap = toAppliedRateSnapshot(fxOrderToBase);
+      if (snap) appliedRates.push(snap);
     }
     if (fxOrderToBase.isStale) {
       warnings.push(
-        `Exchange rate ${fxOrderToBase.pair} is ${fxOrderToBase.ageDays} days old (threshold: ${input.rules.fxStalenessDays} days).`
+        `Exchange rate ${fxOrderToBase.pair} (${fxOrderToBase.effectiveDate}) is ${fxOrderToBase.ageDays} days old (threshold: ${input.rules.fxStalenessDays} days).`
+      );
+    }
+    if (fxOrderToBase.skippedFutureCount > 0) {
+      warnings.push(
+        `Ignored ${fxOrderToBase.skippedFutureCount} future exchange rate record(s) dated after ${input.evaluationReferenceDate}.`
       );
     }
   }
@@ -224,6 +283,7 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
     input.rules.fxStalenessDays
   );
   appliedRates.push(...freightResult.appliedRates);
+  warnings.push(...freightResult.warnings);
   if (freightResult.status === "MISSING") {
     missingItems.push(...freightResult.missingItems);
   }
@@ -239,6 +299,7 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
       input.rules.fxStalenessDays
     );
     appliedRates.push(...res.appliedRates);
+    warnings.push(...res.warnings);
     if (res.status === "MISSING" && res.missingReason) {
       missingItems.push(res.missingReason);
     }
@@ -295,7 +356,10 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
     return {
       pricing: {
         status: "MISSING",
-        targetMarginPct: targetMargin.toFixed(4),
+        marginOutcome: "MISSING",
+        policySnapshot,
+        targetMarginPct: effectiveTarget.toFixed(4),
+        effectiveThresholdPct: effectiveThreshold.toFixed(4),
         orderCurrency,
         baseCurrency,
         fxRateOrderToBase: fxOrderToBase.rate?.toFixed(6) ?? null,
@@ -310,9 +374,16 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
         offeredOrderValueOrder: null,
         estimatedProfitBase: null,
         actualMarginPct: null,
+        orderConcessionOrder: null,
+        orderConcessionBase: null,
+        increaseRequiredForApprovalOrder: null,
+        increaseRequiredForApprovalBase: null,
+        increaseToReachTargetOrder: null,
+        increaseToReachTargetBase: null,
         requiredIncreaseBase: null,
         requiredIncreaseOrder: null,
         requiredIncreasePct: null,
+        withinApprovedTolerance: false,
         lineResults: [],
         costResolutions,
         missingItems,
@@ -338,8 +409,7 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
 
   let totalMfgCostBase = new Decimal(0);
   let totalExporterCostBase = new Decimal(0);
-  let totalMinSafeOrderBase = new Decimal(0);
-  let totalMinSafeOrderCurrency = new Decimal(0);
+  let strictTargetSumOrder = new Decimal(0);
 
   let allOffersProvided = true;
   let totalOfferedOrderBase = new Decimal(0);
@@ -362,27 +432,20 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
     totalMfgCostBase = totalMfgCostBase.plus(lineMfg);
     totalExporterCostBase = totalExporterCostBase.plus(lineTotalCostBase);
 
-    // Minimum safe unit quote in Order Currency (and Base Currency)
     const unitCostOrder = lineUnitCostBase.div(fxOrderToBase.rate!);
     const unitQuoteOrder = calculateMinimumSafeQuote(
       unitCostOrder,
-      targetMargin,
+      effectiveTarget,
       orderCurrency
     );
     const unitQuoteBase = calculateMinimumSafeQuote(
       lineUnitCostBase,
-      targetMargin,
+      effectiveTarget,
       baseCurrency
     );
 
-    const minTotalOrder = roundMoney(unitQuoteOrder.rounded.mul(qty), orderCurrency);
-    const minTotalBase = roundMoney(
-      minTotalOrder.mul(fxOrderToBase.rate!),
-      baseCurrency
-    );
-
-    totalMinSafeOrderCurrency = totalMinSafeOrderCurrency.plus(minTotalOrder);
-    totalMinSafeOrderBase = totalMinSafeOrderBase.plus(minTotalBase);
+    const lineStrictTargetTotalOrder = unitQuoteOrder.rounded.mul(qty);
+    strictTargetSumOrder = strictTargetSumOrder.plus(lineStrictTargetTotalOrder);
 
     let offeredUnitOrder: Decimal | null = null;
     let offeredTotalOrder: Decimal | null = null;
@@ -415,8 +478,10 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
         unitQuoteOrder.rounded,
         offeredUnitOrder
       );
-      lineIncreaseOrder = adj.increaseAmount;
-      lineIncreasePct = adj.increasePct;
+      lineIncreaseOrder = Decimal.max(new Decimal(0), adj.increaseAmount);
+      lineIncreasePct = offeredUnitOrder.gt(0)
+        ? lineIncreaseOrder.div(offeredUnitOrder)
+        : new Decimal(0);
     } else {
       allOffersProvided = false;
     }
@@ -455,10 +520,14 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
       totalExporterCostBase: lineTotalCostBase.toFixed(2),
       minimumSafeUnitPriceBase: unitQuoteBase.rounded.toFixed(2),
       minimumSafeUnitPriceOrder: unitQuoteOrder.rounded.toFixed(2),
-      minimumSafeTotalOrder: minTotalOrder.toFixed(2),
-      buyerOfferedUnitPriceOrder: offeredUnitOrder?.toFixed(2) ?? null,
-      buyerOfferedTotalOrder: offeredTotalOrder?.toFixed(2) ?? null,
-      buyerOfferedTotalBase: offeredTotalBase?.toFixed(2) ?? null,
+      minimumSafeTotalOrder: roundMoney(lineStrictTargetTotalOrder, orderCurrency).toFixed(2),
+      buyerOfferedUnitPriceOrder: offeredUnitOrder?.toString() ?? null,
+      buyerOfferedTotalOrder: offeredTotalOrder
+        ? roundMoney(offeredTotalOrder, orderCurrency).toFixed(2)
+        : null,
+      buyerOfferedTotalBase: offeredTotalBase
+        ? roundMoney(offeredTotalBase, baseCurrency).toFixed(2)
+        : null,
       estimatedProfitBase: lineProfitBase?.toFixed(2) ?? null,
       actualMarginPct: lineMargin?.toFixed(6) ?? null,
       requiredPriceIncreaseOrder: lineIncreaseOrder?.toFixed(2) ?? null,
@@ -466,15 +535,28 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
     });
   }
 
+  // Strict target quote in order and base currency
+  const strictTargetTotalOrderRounded = ceilToCurrencyPrecision(
+    strictTargetSumOrder,
+    orderCurrency
+  );
+  const strictTargetTotalBaseRounded = ceilToCurrencyPrecision(
+    strictTargetSumOrder.mul(fxOrderToBase.rate!),
+    baseCurrency
+  );
+
   // Aggregate profitability MUST use revenue & cost totals, never average line percentages
   if (!allOffersProvided) {
     missingItems.push(
-      "Buyer offered price is missing for one or more line items. Minimum safe quote has been calculated."
+      "Buyer offered price is missing for one or more line items. Minimum price for target margin has been calculated."
     );
     return {
       pricing: {
         status: "MISSING",
-        targetMarginPct: targetMargin.toFixed(4),
+        marginOutcome: "MISSING",
+        policySnapshot,
+        targetMarginPct: effectiveTarget.toFixed(4),
+        effectiveThresholdPct: effectiveThreshold.toFixed(4),
         orderCurrency,
         baseCurrency,
         fxRateOrderToBase: fxOrderToBase.rate.toFixed(6),
@@ -483,15 +565,22 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
         totalExporterFreightBase: exporterFreightBase.toFixed(2),
         totalBuyerPaidFreightBase: buyerFreightBase.toFixed(2),
         totalExporterCostBase: totalExporterCostBase.toFixed(2),
-        minimumSafeOrderValueBase: totalMinSafeOrderBase.toFixed(2),
-        minimumSafeOrderValueOrder: totalMinSafeOrderCurrency.toFixed(2),
+        minimumSafeOrderValueBase: strictTargetTotalBaseRounded.toFixed(2),
+        minimumSafeOrderValueOrder: strictTargetTotalOrderRounded.toFixed(2),
         offeredOrderValueBase: null,
         offeredOrderValueOrder: null,
         estimatedProfitBase: null,
         actualMarginPct: null,
+        orderConcessionOrder: null,
+        orderConcessionBase: null,
+        increaseRequiredForApprovalOrder: null,
+        increaseRequiredForApprovalBase: null,
+        increaseToReachTargetOrder: null,
+        increaseToReachTargetBase: null,
         requiredIncreaseBase: null,
         requiredIncreaseOrder: null,
         requiredIncreasePct: null,
+        withinApprovedTolerance: false,
         lineResults,
         costResolutions,
         missingItems,
@@ -507,36 +596,105 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
     totalExporterCostBase
   );
 
-  // Use exact unrounded minimum safe order value check against target margin:
-  // If actualMargin < targetMargin (within 1e-7 tolerance), pricing FAILS -> REPRICE
-  const minAggregateOrderBase = calculateMinimumSafeQuote(
-    totalExporterCostBase,
-    targetMargin,
-    baseCurrency
+  // Full-precision threshold checks: compare (revenue - cost) vs revenue * threshold (NO epsilon!)
+  const atOrAboveTarget = aggProfit.profit.gte(
+    totalOfferedOrderBase.mul(effectiveTarget)
   );
-  const minAggregateOrderCurrency = calculateMinimumSafeQuote(
-    totalExporterCostBase.div(fxOrderToBase.rate!),
-    targetMargin,
-    orderCurrency
+  const atOrAboveThreshold = aggProfit.profit.gte(
+    totalOfferedOrderBase.mul(effectiveThreshold)
+  );
+  const atOrAboveFloor = aggProfit.profit.gte(
+    totalOfferedOrderBase.mul(floor)
   );
 
-  const adjBase = calculateRequiredPriceAdjustment(
-    minAggregateOrderBase.rounded,
-    totalOfferedOrderBase
+  // Order concession against target quote: max(0, sum(strict target unit quotes * qty) - unrounded offered revenue)
+  const orderConcessionOrder = Decimal.max(
+    new Decimal(0),
+    strictTargetSumOrder.minus(totalOfferedOrderCurrency)
   );
-  const adjOrder = calculateRequiredPriceAdjustment(
-    minAggregateOrderCurrency.rounded,
-    totalOfferedOrderCurrency
-  );
+  // Convert total concession once to base currency using snapshot FX rate
+  const orderConcessionBase = orderConcessionOrder.mul(fxOrderToBase.rate!);
 
-  const marginPasses = aggProfit.actualMargin.gte(
-    targetMargin.minus(new Decimal("0.00001"))
+  // Cap check: null = no cap, 0 = disables below-target exceptions, >0 = concessionBase <= maxCapBase
+  const capPasses =
+    maxCapBase === null
+      ? true
+      : maxCapBase.eq(0)
+      ? false
+      : orderConcessionBase.lte(maxCapBase);
+
+  const increaseToTargetOrder = Decimal.max(
+    new Decimal(0),
+    strictTargetSumOrder.minus(totalOfferedOrderCurrency)
   );
+  const increaseToTargetBase = increaseToTargetOrder.mul(fxOrderToBase.rate!);
+
+  let marginOutcome: MarginOutcome;
+  let status: "PASS" | "FAIL";
+  let withinApprovedTolerance = false;
+  let increaseForApprovalOrder = new Decimal(0);
+
+  if (atOrAboveTarget) {
+    marginOutcome = "PASS_AT_TARGET";
+    status = "PASS";
+  } else if (atOrAboveThreshold && capPasses) {
+    marginOutcome = "PASS_WITH_TOLERANCE";
+    status = "PASS";
+    withinApprovedTolerance = true;
+  } else {
+    status = "FAIL";
+    if (!atOrAboveFloor) {
+      marginOutcome = "FAIL_HARD_FLOOR";
+    } else if (!atOrAboveThreshold) {
+      marginOutcome = "FAIL_MARGIN_SHORTFALL";
+    } else {
+      marginOutcome = "FAIL_CONCESSION_CAP";
+    }
+
+    // Minimum total order revenue needed for approval (satisfies BOTH threshold and cap)
+    const totalCostOrder = totalExporterCostBase.div(fxOrderToBase.rate!);
+    const minRevForThresholdOrder = calculateMinimumSafeQuote(
+      totalCostOrder,
+      effectiveThreshold,
+      orderCurrency
+    ).rounded;
+
+    let minRevForCapOrder = new Decimal(0);
+    if (maxCapBase !== null) {
+      if (maxCapBase.eq(0)) {
+        minRevForCapOrder = strictTargetSumOrder;
+      } else {
+        const maxCapOrder = maxCapBase.div(fxOrderToBase.rate!);
+        minRevForCapOrder = ceilToCurrencyPrecision(
+          Decimal.max(new Decimal(0), strictTargetSumOrder.minus(maxCapOrder)),
+          orderCurrency
+        );
+      }
+    }
+
+    const requiredRevenueForApprovalOrder = Decimal.max(
+      minRevForThresholdOrder,
+      minRevForCapOrder
+    );
+    increaseForApprovalOrder = Decimal.max(
+      new Decimal(0),
+      requiredRevenueForApprovalOrder.minus(totalOfferedOrderCurrency)
+    );
+  }
+
+  const increaseForApprovalBase = increaseForApprovalOrder.mul(fxOrderToBase.rate!);
+
+  const requiredIncreasePct = totalOfferedOrderCurrency.gt(0)
+    ? increaseToTargetOrder.div(totalOfferedOrderCurrency)
+    : new Decimal(0);
 
   return {
     pricing: {
-      status: marginPasses ? "PASS" : "FAIL",
-      targetMarginPct: targetMargin.toFixed(4),
+      status,
+      marginOutcome,
+      policySnapshot,
+      targetMarginPct: effectiveTarget.toFixed(4),
+      effectiveThresholdPct: effectiveThreshold.toFixed(4),
       orderCurrency,
       baseCurrency,
       fxRateOrderToBase: fxOrderToBase.rate.toFixed(6),
@@ -545,8 +703,8 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
       totalExporterFreightBase: exporterFreightBase.toFixed(2),
       totalBuyerPaidFreightBase: buyerFreightBase.toFixed(2),
       totalExporterCostBase: totalExporterCostBase.toFixed(2),
-      minimumSafeOrderValueBase: minAggregateOrderBase.rounded.toFixed(2),
-      minimumSafeOrderValueOrder: minAggregateOrderCurrency.rounded.toFixed(2),
+      minimumSafeOrderValueBase: strictTargetTotalBaseRounded.toFixed(2),
+      minimumSafeOrderValueOrder: strictTargetTotalOrderRounded.toFixed(2),
       offeredOrderValueBase: roundMoney(totalOfferedOrderBase, baseCurrency).toFixed(2),
       offeredOrderValueOrder: roundMoney(
         totalOfferedOrderCurrency,
@@ -554,13 +712,35 @@ export function runPricingEngine(input: EvaluationPipelineInput): {
       ).toFixed(2),
       estimatedProfitBase: roundMoney(aggProfit.profit, baseCurrency).toFixed(2),
       actualMarginPct: aggProfit.actualMargin.toFixed(6),
-      requiredIncreaseBase: marginPasses
-        ? "0.00"
-        : roundMoney(adjBase.increaseAmount, baseCurrency).toFixed(2),
-      requiredIncreaseOrder: marginPasses
-        ? "0.00"
-        : roundMoney(adjOrder.increaseAmount, orderCurrency).toFixed(2),
-      requiredIncreasePct: marginPasses ? "0.000000" : adjOrder.increasePct.toFixed(6),
+      orderConcessionOrder: roundMoney(orderConcessionOrder, orderCurrency).toFixed(2),
+      orderConcessionBase: roundMoney(orderConcessionBase, baseCurrency).toFixed(2),
+      increaseRequiredForApprovalOrder: ceilToCurrencyPrecision(
+        increaseForApprovalOrder,
+        orderCurrency
+      ).toFixed(2),
+      increaseRequiredForApprovalBase: ceilToCurrencyPrecision(
+        increaseForApprovalBase,
+        baseCurrency
+      ).toFixed(2),
+      increaseToReachTargetOrder: ceilToCurrencyPrecision(
+        increaseToTargetOrder,
+        orderCurrency
+      ).toFixed(2),
+      increaseToReachTargetBase: ceilToCurrencyPrecision(
+        increaseToTargetBase,
+        baseCurrency
+      ).toFixed(2),
+      // Keep backward-compatible fields representing gap to target quote
+      requiredIncreaseBase:
+        status === "PASS"
+          ? "0.00"
+          : ceilToCurrencyPrecision(increaseToTargetBase, baseCurrency).toFixed(2),
+      requiredIncreaseOrder:
+        status === "PASS"
+          ? "0.00"
+          : ceilToCurrencyPrecision(increaseToTargetOrder, orderCurrency).toFixed(2),
+      requiredIncreasePct: status === "PASS" ? "0.000000" : requiredIncreasePct.toFixed(6),
+      withinApprovedTolerance,
       lineResults,
       costResolutions,
       missingItems,

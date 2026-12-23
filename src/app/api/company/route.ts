@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/database/prisma";
-import { handleApiError } from "@/lib/errors/app-error";
+import { AppError, handleApiError } from "@/lib/errors/app-error";
 import { requireSession } from "@/lib/security/auth";
 import { recordAuditLog } from "@/modules/audit/audit-service";
 
@@ -47,6 +47,8 @@ const UpdateCompanySchema = z.object({
     .object({
       defaultTargetMargin: z.coerce.number().min(0).lt(1),
       minAcceptableMargin: z.coerce.number().min(0).lt(1),
+      marginTolerance: z.coerce.number().min(0).max(1),
+      maxOrderConcessionBase: z.coerce.number().min(0).nullable(),
       availableWorkingCapital: z.coerce.number().min(0),
       committedWorkingCapital: z.coerce.number().min(0),
       defaultEfficiencyPct: z.coerce.number().min(1).max(100),
@@ -84,6 +86,24 @@ export async function PATCH(request: Request) {
           })
         : await tx.company.findUniqueOrThrow({ where: { id: session.companyId } });
 
+      if (data.settings) {
+        const currentSettings = await tx.companySettings.findUnique({
+          where: { companyId: session.companyId },
+        });
+        const effTarget =
+          data.settings.defaultTargetMargin ??
+          Number(currentSettings?.defaultTargetMargin ?? 0.2);
+        const effFloor =
+          data.settings.minAcceptableMargin ??
+          Number(currentSettings?.minAcceptableMargin ?? 0.12);
+        if (effFloor < 0 || effFloor > effTarget || effTarget >= 1) {
+          throw new AppError(
+            "Margin policy invalid: ensure 0% <= minimum acceptable floor <= target selling margin < 100%.",
+            400
+          );
+        }
+      }
+
       const settings = data.settings
         ? await tx.companySettings.upsert({
             where: { companyId: session.companyId },
@@ -93,6 +113,15 @@ export async function PATCH(request: Request) {
               }),
               ...(data.settings.minAcceptableMargin !== undefined && {
                 minAcceptableMargin: data.settings.minAcceptableMargin.toFixed(4),
+              }),
+              ...(data.settings.marginTolerance !== undefined && {
+                marginTolerance: data.settings.marginTolerance.toFixed(4),
+              }),
+              ...(data.settings.maxOrderConcessionBase !== undefined && {
+                maxOrderConcessionBase:
+                  data.settings.maxOrderConcessionBase === null
+                    ? null
+                    : data.settings.maxOrderConcessionBase.toFixed(2),
               }),
               ...(data.settings.availableWorkingCapital !== undefined && {
                 availableWorkingCapital: data.settings.availableWorkingCapital.toFixed(2),

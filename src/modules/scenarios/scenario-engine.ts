@@ -58,6 +58,23 @@ function applyAdvanceTerms(
 ): EvaluationPipelineInput {
   const next = cloneInput(input);
   const balancePct = Math.max(0, 100 - advancePct);
+  const origBal =
+    next.paymentTerms.milestones.find((m) => m.sequence > 1) ??
+    next.paymentTerms.milestones.find((m) => m.triggerEvent !== "ORDER_CONFIRMATION");
+  const defaultBalTrigger =
+    next.paymentTerms.triggerEvent === "ORDER_CONFIRMATION"
+      ? "CARGO_READY"
+      : next.paymentTerms.triggerEvent;
+  const resolvedBalTrigger =
+    origBal && (origBal.expectedDate || (origBal.triggerEvent !== "SHIPMENT_DATE" && origBal.triggerEvent !== "BILL_OF_LADING"))
+      ? origBal.triggerEvent
+      : defaultBalTrigger === "SHIPMENT_DATE" || defaultBalTrigger === "BILL_OF_LADING"
+      ? origBal?.expectedDate
+        ? defaultBalTrigger
+        : "CARGO_READY"
+      : defaultBalTrigger;
+  const resolvedBalDate = origBal?.expectedDate ?? null;
+
   next.paymentTerms = {
     structureType: advancePct >= 100 ? "FULL_ADVANCE" : "PARTIAL_ADVANCE",
     creditDays: balancePct === 0 ? 0 : input.paymentTerms.creditDays,
@@ -95,12 +112,9 @@ function applyAdvanceTerms(
               description: `${balancePct}% Balance (${input.paymentTerms.creditDays > 0 ? `Net ${input.paymentTerms.creditDays}d` : "on Dispatch"})`,
               percentage: String(balancePct),
               fixedAmount: null,
-              expectedDate: null,
+              expectedDate: resolvedBalDate,
               daysAfterTrigger: input.paymentTerms.creditDays,
-              triggerEvent:
-                input.paymentTerms.triggerEvent === "ORDER_CONFIRMATION"
-                  ? "SHIPMENT_DATE"
-                  : input.paymentTerms.triggerEvent,
+              triggerEvent: resolvedBalTrigger,
               currency: input.orderCurrency,
             },
           ],
@@ -110,7 +124,7 @@ function applyAdvanceTerms(
 
 /**
  * Deterministic search for minimum feasible advance % (from current up to 100%)
- * by re-running the full cash-flow & evaluation pipeline.
+ * by re-running the full cash-flow & evaluation pipeline at every integer step (including 99% and 100%).
  * Never treats an advance arriving after an earlier deficit as resolving that deficit.
  */
 function findMinimumFeasibleAdvance(
@@ -118,30 +132,20 @@ function findMinimumFeasibleAdvance(
   startPct: number
 ): { feasiblePct: number | null; result: FullEvaluationResult } {
   const start = Math.max(0, Math.min(100, Math.ceil(startPct)));
-  let bestResult: FullEvaluationResult | null = null;
+  let lastResult: FullEvaluationResult | null = null;
 
-  for (let pct = start; pct <= 100; pct += 5) {
+  for (let pct = start; pct <= 100; pct += 1) {
     const candidateInput = applyAdvanceTerms(baseInput, pct);
     const res = evaluateRfqPipeline(candidateInput);
-    bestResult = res;
-    if (res.workingCapitalStatus === "PASS") {
-      // Refine down by 1% steps inside the 5% bracket for exact minimum integer %
-      let exactPct = pct;
-      for (let fine = Math.max(start, pct - 4); fine < pct; fine++) {
-        const fineRes = evaluateRfqPipeline(applyAdvanceTerms(baseInput, fine));
-        if (fineRes.workingCapitalStatus === "PASS") {
-          exactPct = fine;
-          bestResult = fineRes;
-          break;
-        }
-      }
-      return { feasiblePct: exactPct, result: bestResult };
+    lastResult = res;
+    if (res.workingCapitalStatus === "PASS" && res.paymentTermsStatus === "PASS") {
+      return { feasiblePct: pct, result: res };
     }
   }
 
   return {
     feasiblePct: null,
-    result: bestResult ?? evaluateRfqPipeline(applyAdvanceTerms(baseInput, 100)),
+    result: lastResult ?? evaluateRfqPipeline(applyAdvanceTerms(baseInput, 100)),
   };
 }
 
@@ -213,7 +217,7 @@ export function generateAlternativeScenarios(
       name: `Scenario C: Revise Terms (${pctLabel})`,
       scenarioType: "TERMS_ADJUSTMENT",
       isRecommended: search.result.primaryDecision === "ACCEPT",
-      isFeasible: search.feasiblePct !== null && search.result.workingCapitalStatus === "PASS",
+      isFeasible: search.result.primaryDecision === "ACCEPT",
       parameters: {
         revisedAdvancePct: search.feasiblePct ?? 100,
       },
@@ -255,11 +259,14 @@ export function generateAlternativeScenarios(
     }
 
     const combinedRes = evaluateRfqPipeline(combinedInput);
+    const isCombinedAccept = combinedRes.primaryDecision === "ACCEPT";
     scenarios.push({
-      name: "Scenario D: Combined Feasible Package",
+      name: isCombinedAccept
+        ? "Scenario D: Combined Adjustment Package (Feasible)"
+        : "Scenario D: Combined Adjustment Package (Still Blocked)",
       scenarioType: "COMBINED_ADJUSTMENT",
-      isRecommended: combinedRes.primaryDecision === "ACCEPT",
-      isFeasible: combinedRes.primaryDecision === "ACCEPT",
+      isRecommended: isCombinedAccept,
+      isFeasible: isCombinedAccept,
       parameters: params,
       result: combinedRes,
     });

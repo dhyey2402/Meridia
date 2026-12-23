@@ -12,6 +12,15 @@ export type DecisionType =
 export type AssessmentStatus = "PASS" | "FAIL" | "MISSING";
 export type ReasonSeverity = "BLOCKING" | "WARNING" | "INFO" | "PASS";
 
+export type MarginOutcome =
+  | "PASS_AT_TARGET"
+  | "PASS_WITH_TOLERANCE"
+  | "FAIL_HARD_FLOOR"
+  | "FAIL_MARGIN_SHORTFALL"
+  | "FAIL_CONCESSION_CAP"
+  | "MISSING"
+  | "INVALID_POLICY";
+
 export type CostSelectionMethod =
   | "LATEST"
   | "SELECTED_RECORD"
@@ -68,10 +77,20 @@ export interface ExchangeRateRecord {
   sourceNote?: string | null;
 }
 
+export interface AppliedRateSnapshot {
+  rateId: string | null;
+  pair: string;
+  rate: string;
+  effectiveDate: string;
+  isInverse: boolean;
+}
+
 export interface CompanyRulesInput {
   baseCurrency: CurrencyCode;
-  defaultTargetMargin: string; // e.g. "0.20"
-  minAcceptableMargin: string;
+  defaultTargetMargin: string; // decimal e.g. "0.2000"
+  minAcceptableMargin: string; // floor decimal e.g. "0.1800"
+  marginTolerance: string; // internal decimal e.g. "0.0010" for 0.10 percentage points
+  maxOrderConcessionBase: string | null; // optional cap in company base currency; "0" disables exceptions; null = uncapped
   availableWorkingCapital: string;
   committedWorkingCapital: string;
   defaultEfficiencyPct: string;
@@ -170,6 +189,7 @@ export interface RfqLineItemInput {
 export interface MaterialRequirementInput {
   id: string;
   rfqLineItemId?: string | null;
+  coversCostComponentCategory?: CostCategory | null;
   materialName: string;
   requiredQuantity: string;
   availableQuantity: string;
@@ -197,6 +217,7 @@ export interface FreightInput {
   incotermReference?: string | null;
   namedLocation?: string | null;
   insuranceResponsibility: ResponsibleParty;
+  confirmedZeroExporterFreight?: boolean;
   expenses: FreightExpenseInput[];
 }
 
@@ -228,7 +249,7 @@ export interface EvaluationPipelineInput {
   orderCurrency: CurrencyCode;
   requestedCargoReadyDate: string;
   expectedOrderConfirmDate?: string | null;
-  evaluationReferenceDate: string; // usually today or rfqDate
+  evaluationReferenceDate: string;
   targetMarginOverride?: string | null;
   productionBufferDaysOverride?: number | null;
   qaDurationDaysOverride?: number | null;
@@ -285,14 +306,27 @@ export interface LinePricingResult {
   buyerOfferedTotalOrder: string | null;
   buyerOfferedTotalBase: string | null;
   estimatedProfitBase: string | null;
-  actualMarginPct: string | null; // decimal e.g. "0.1667"
+  actualMarginPct: string | null;
   requiredPriceIncreaseOrder: string | null;
   requiredPriceIncreasePct: string | null;
 }
 
+export interface PricingPolicySnapshot {
+  effectiveTargetMargin: string;
+  companyFloorMargin: string;
+  marginTolerance: string;
+  effectiveThresholdMargin: string;
+  maxOrderConcessionBase: string | null;
+  policyValid: boolean;
+  policyError?: string;
+}
+
 export interface PricingEngineOutput {
   status: AssessmentStatus;
+  marginOutcome: MarginOutcome;
+  policySnapshot: PricingPolicySnapshot;
   targetMarginPct: string;
+  effectiveThresholdPct: string;
   orderCurrency: CurrencyCode;
   baseCurrency: CurrencyCode;
   fxRateOrderToBase: string | null;
@@ -307,9 +341,16 @@ export interface PricingEngineOutput {
   offeredOrderValueOrder: string | null;
   estimatedProfitBase: string | null;
   actualMarginPct: string | null;
+  orderConcessionOrder: string | null;
+  orderConcessionBase: string | null;
+  increaseRequiredForApprovalOrder: string | null;
+  increaseRequiredForApprovalBase: string | null;
+  increaseToReachTargetOrder: string | null;
+  increaseToReachTargetBase: string | null;
   requiredIncreaseBase: string | null;
   requiredIncreaseOrder: string | null;
   requiredIncreasePct: string | null;
+  withinApprovedTolerance: boolean;
   lineResults: LinePricingResult[];
   costResolutions: LineCostResolution[];
   missingItems: string[];
@@ -342,21 +383,25 @@ export interface ProductionScheduleOutput {
   productionStatus: AssessmentStatus;
   materialStatus: AssessmentStatus;
   deadlineStatus: AssessmentStatus;
+  materialCoverageMode: "EXPLICIT_CONFIRMED" | "UNREVIEWED_ASSUMED";
   orderConfirmDate: string;
   materialReadyDate: string | null;
+  materialDelayDays: number;
   earliestProductionStartDate: string | null;
   productionCompletionDate: string | null;
   qaCompletionDate: string | null;
   packagingCompletionDate: string | null;
   feasibleCargoReadyDate: string | null;
   requestedCargoReadyDate: string;
-  delayDays: number | null; // positive = late, <=0 = on time
+  delayDays: number | null;
   totalRequiredHours: string;
   totalAvailableHoursInWindow: string;
   overallUtilizationPct: string;
   bottleneckResourceId: string | null;
   bottleneckResourceName: string | null;
+  bindingMaterialName: string | null;
   capacityShortageHours: string;
+  intrinsicCapacityShortageHours?: string;
   resourceBreakdown: ResourceScheduleBreakdown[];
   materialAssessments: Array<{
     materialName: string;
@@ -408,6 +453,7 @@ export interface CashFlowOutput {
   events: CashFlowEventOutput[];
   sameDayOrderingAssumption: string;
   missingItems: string[];
+  paymentFailureItems?: string[];
   warnings: string[];
 }
 
@@ -446,12 +492,7 @@ export interface FullEvaluationResult {
   pricing: PricingEngineOutput;
   schedule: ProductionScheduleOutput;
   cashFlow: CashFlowOutput;
-  appliedRatesSnapshot: Array<{
-    pair: string;
-    rate: string;
-    effectiveDate: string;
-    isInverse: boolean;
-  }>;
+  appliedRatesSnapshot: AppliedRateSnapshot[];
   appliedRulesSnapshot: CompanyRulesInput;
 }
 

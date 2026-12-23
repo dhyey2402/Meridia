@@ -76,9 +76,18 @@ export async function POST(
       appliedRulesSnapshot: evaluation.snapshot.rulesSnapshotJson as never,
     };
 
+    const metaSnap = (evaluation.snapshot.rfqMetadataSnapshotJson ?? null) as {
+      rfqNumber?: string;
+      buyerName?: string;
+    } | null;
+    const inputSnap = (evaluation.snapshot.inputSnapshotJson ?? null) as {
+      rfqNumber?: string;
+      buyerName?: string;
+    } | null;
+
     const explanation = await generateEvaluationExplanation({
-      rfqNumber: evaluation.rfq.rfqNumber,
-      buyerName: evaluation.rfq.buyerName,
+      rfqNumber: metaSnap?.rfqNumber ?? inputSnap?.rfqNumber ?? evaluation.rfq.rfqNumber,
+      buyerName: metaSnap?.buyerName ?? inputSnap?.buyerName ?? evaluation.rfq.buyerName,
       result: reconstructedResult,
     });
 

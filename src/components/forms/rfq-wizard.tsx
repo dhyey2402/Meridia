@@ -56,6 +56,9 @@ export interface RfqWizardInitialData {
     fixedOrderExpense: string;
   }>;
   materials: Array<{
+    rfqLineIndex?: number | null;
+    rfqLineItemId?: string | null;
+    coversCostComponentCategory?: string | null;
     materialName: string;
     requiredQuantity: string;
     availableQuantity: string;
@@ -72,6 +75,7 @@ export interface RfqWizardInitialData {
     incotermReference: string;
     namedLocation: string;
     insuranceResponsibility: "BUYER" | "EXPORTER";
+    confirmedZeroExporterFreight?: boolean;
     expenses: Array<{
       expenseType: "INLAND_TRANSPORT" | "MAIN_FREIGHT" | "INSURANCE" | "HANDLING" | "OTHER";
       costBasis: "FIXED_ORDER" | "PER_UNIT";
@@ -131,6 +135,9 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
   const [saving, setSaving] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [appliedCompanyDefaults, setAppliedCompanyDefaults] = useState(false);
+  const [restoredDraftNotice, setRestoredDraftNotice] = useState(false);
+  const DRAFT_KEY = "meridia:new-rfq-draft-v1";
 
   const todayIso = toIsoDate(new Date());
   const defaultCargoIso = toIsoDate(addCalendarDays(new Date(), 30));
@@ -217,12 +224,13 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         incotermReference: "FOB",
         namedLocation: "Mundra Port",
         insuranceResponsibility: "BUYER",
+        confirmedZeroExporterFreight: false,
         expenses: [],
       },
       paymentTerms: {
         structureType: "PARTIAL_ADVANCE",
         creditDays: "30",
-        triggerEvent: "SHIPMENT_DATE",
+        triggerEvent: "CARGO_READY",
         milestones: [
           {
             sequence: 1,
@@ -236,18 +244,125 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
           },
           {
             sequence: 2,
-            description: "70% Balance Net 30 Days from Shipment",
+            description: "70% Balance Net 30 Days from Cargo Ready",
             percentage: "70",
             fixedAmount: "",
             expectedDate: "",
             daysAfterTrigger: "30",
-            triggerEvent: "SHIPMENT_DATE",
+            triggerEvent: "CARGO_READY",
             currency: "USD",
           },
         ],
       },
     };
   });
+
+  // Restore incomplete draft for new RFQs on mount (prevents accidental loss)
+  useEffect(() => {
+    if (initialData) return;
+    try {
+      const raw = sessionStorage.getItem(DRAFT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as RfqWizardInitialData;
+      if (parsed && parsed.buyerName !== undefined && Array.isArray(parsed.lineItems)) {
+        setForm(parsed);
+        setDirty(true);
+        setRestoredDraftNotice(true);
+      }
+    } catch {
+      // Ignore invalid stored draft
+    }
+  }, [initialData]);
+
+  // Apply company settings defaults cleanly to fresh evaluations before edits
+  useEffect(() => {
+    if (initialData || appliedCompanyDefaults || dirty || !settings) return;
+    setAppliedCompanyDefaults(true);
+    setForm((prev) => {
+      const defFreight = settings.defaultFreightResponsibility as
+        | "BUYER_PAID"
+        | "EXPORTER_PAID"
+        | "SPLIT"
+        | undefined;
+      const defTerms = settings.defaultPaymentTerms as
+        | {
+            advancePct?: number;
+            creditDays?: number;
+            triggerEvent?: string;
+          }
+        | null
+        | undefined;
+      const adv =
+        typeof defTerms?.advancePct === "number" ? defTerms.advancePct : 30;
+      const cred =
+        typeof defTerms?.creditDays === "number" ? defTerms.creditDays : 30;
+      const trig =
+        defTerms?.triggerEvent === "CARGO_READY" ||
+        defTerms?.triggerEvent === "ORDER_CONFIRMATION" ||
+        defTerms?.triggerEvent === "MATERIAL_ARRIVAL"
+          ? defTerms.triggerEvent
+          : "CARGO_READY";
+      const bal = Math.max(0, 100 - adv);
+      return {
+        ...prev,
+        freight: {
+          ...prev.freight,
+          responsibility: defFreight ?? prev.freight.responsibility,
+        },
+        paymentTerms: {
+          structureType: adv >= 100 ? "FULL_ADVANCE" : "PARTIAL_ADVANCE",
+          creditDays: String(cred),
+          triggerEvent: trig as never,
+          milestones:
+            adv >= 100
+              ? [
+                  {
+                    sequence: 1,
+                    description: "100% Advance on Order Confirmation",
+                    percentage: "100",
+                    fixedAmount: "",
+                    expectedDate: "",
+                    daysAfterTrigger: "0",
+                    triggerEvent: "ORDER_CONFIRMATION",
+                    currency: prev.orderCurrency,
+                  },
+                ]
+              : [
+                  {
+                    sequence: 1,
+                    description: `${adv}% Advance on Order Confirmation`,
+                    percentage: String(adv),
+                    fixedAmount: "",
+                    expectedDate: "",
+                    daysAfterTrigger: "0",
+                    triggerEvent: "ORDER_CONFIRMATION",
+                    currency: prev.orderCurrency,
+                  },
+                  {
+                    sequence: 2,
+                    description: `${bal}% Balance (${cred > 0 ? `Net ${cred}d` : "on Dispatch"})`,
+                    percentage: String(bal),
+                    fixedAmount: "",
+                    expectedDate: "",
+                    daysAfterTrigger: String(cred),
+                    triggerEvent: trig as never,
+                    currency: prev.orderCurrency,
+                  },
+                ],
+        },
+      };
+    });
+  }, [initialData, appliedCompanyDefaults, dirty, settings]);
+
+  // Persist incomplete new RFQ draft to sessionStorage
+  useEffect(() => {
+    if (initialData || !dirty) return;
+    try {
+      sessionStorage.setItem(DRAFT_KEY, JSON.stringify(form));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [form, dirty, initialData]);
 
   // Unsaved-change browser guard
   useEffect(() => {
@@ -300,12 +415,12 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
         },
         {
           sequence: 2,
-          description: "70% Balance Net 30 from Shipment",
+          description: "70% Balance Net 30 from Cargo Ready",
           percentage: "70",
           fixedAmount: "",
           expectedDate: "",
           daysAfterTrigger: "30",
-          triggerEvent: "SHIPMENT_DATE",
+          triggerEvent: "CARGO_READY",
           currency: cur,
         },
       ];
@@ -411,6 +526,13 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
       fixedOrderExpense: Number(li.fixedOrderExpense || 0),
     })),
     materials: form.materials.map((m) => ({
+      rfqLineIndex:
+        m.rfqLineIndex !== null && m.rfqLineIndex !== undefined
+          ? m.rfqLineIndex
+          : null,
+      rfqLineItemId: m.rfqLineItemId || null,
+      coversCostComponentCategory:
+        m.coversCostComponentCategory === "RAW_MATERIAL" ? "RAW_MATERIAL" : null,
       materialName: m.materialName,
       requiredQuantity: Number(m.requiredQuantity || 0),
       availableQuantity: Number(m.availableQuantity || 0),
@@ -427,6 +549,7 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
       incotermReference: form.freight.incotermReference || null,
       namedLocation: form.freight.namedLocation || null,
       insuranceResponsibility: form.freight.insuranceResponsibility,
+      confirmedZeroExporterFreight: Boolean(form.freight.confirmedZeroExporterFreight),
       expenses: form.freight.expenses.map((e) => ({
         expenseType: e.expenseType,
         costBasis: e.costBasis,
@@ -493,6 +616,13 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
 
       const savedRfqId = saveJson.rfq.id as string;
       setDirty(false);
+      if (!initialData) {
+        try {
+          sessionStorage.removeItem(DRAFT_KEY);
+        } catch {
+          // Ignore storage error
+        }
+      }
 
       if (!andEvaluate) {
         toast.success(`Saved draft ${saveJson.rfq.rfqNumber}`);
@@ -504,7 +634,10 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
       const evalRes = await fetch(`/api/rfqs/${savedRfqId}/evaluate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expectedEditRevision: saveJson.rfq.editRevision }),
+        body: JSON.stringify({
+          expectedEditRevision: saveJson.rfq.editRevision,
+          idempotencyKey: crypto.randomUUID(),
+        }),
       });
       const evalJson = await evalRes.json();
       if (!evalRes.ok) {
@@ -531,6 +664,28 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
 
   return (
     <div className="space-y-5">
+      {restoredDraftNotice && !initialData && (
+        <div className="flex items-center justify-between rounded-md border border-teal-200 bg-teal-50/70 px-3 py-2 text-xs text-teal-900">
+          <span>Restored your unsaved RFQ draft from this browser session.</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              try {
+                sessionStorage.removeItem(DRAFT_KEY);
+              } catch {
+                // Ignore
+              }
+              setRestoredDraftNotice(false);
+              setDirty(false);
+              window.location.reload();
+            }}
+          >
+            Discard Draft
+          </Button>
+        </div>
+      )}
       {/* Step Indicator */}
       <Card>
         <CardContent className="p-3">
@@ -686,6 +841,28 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
             </div>
 
             {/* Line Items */}
+            {form.freight.responsibility !== "BUYER_PAID" &&
+              !form.freight.expenses.some((e) => e.responsibleParty === "EXPORTER") && (
+                <label className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.freight.confirmedZeroExporterFreight)}
+                    onChange={(e) =>
+                      updateForm((p) => ({
+                        ...p,
+                        freight: {
+                          ...p.freight,
+                          confirmedZeroExporterFreight: e.target.checked,
+                        },
+                      }))
+                    }
+                  />
+                  <span>
+                    Explicitly confirm ₹0 / zero exporter-borne freight expenses (otherwise an unpriced {form.freight.responsibility} freight line returns NEED INPUT).
+                  </span>
+                </label>
+              )}
+
             <div className="border-t border-slate-100 pt-4">
               <div className="flex items-center justify-between mb-3">
                 <div>
@@ -1130,6 +1307,28 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
               . Hypothetical RFQ evaluation respects existing confirmed commitments without reserving capacity permanently.
             </div>
 
+            {form.freight.responsibility !== "BUYER_PAID" &&
+              !form.freight.expenses.some((e) => e.responsibleParty === "EXPORTER") && (
+                <label className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.freight.confirmedZeroExporterFreight)}
+                    onChange={(e) =>
+                      updateForm((p) => ({
+                        ...p,
+                        freight: {
+                          ...p.freight,
+                          confirmedZeroExporterFreight: e.target.checked,
+                        },
+                      }))
+                    }
+                  />
+                  <span>
+                    Explicitly confirm ₹0 / zero exporter-borne freight expenses (otherwise an unpriced {form.freight.responsibility} freight line returns NEED INPUT).
+                  </span>
+                </label>
+              )}
+
             <div className="border-t border-slate-100 pt-4">
               <div className="flex items-center justify-between mb-3">
                 <div>
@@ -1150,6 +1349,8 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                       materials: [
                         ...p.materials,
                         {
+                          rfqLineIndex: 0,
+                          coversCostComponentCategory: "RAW_MATERIAL",
                           materialName: "",
                           requiredQuantity: "500",
                           availableQuantity: "0",
@@ -1353,6 +1554,60 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                           />
                         </div>
                       </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                        <div className="space-y-1">
+                          <Label>Applies To Product Line (Cash-Flow Matching)</Label>
+                          <Select
+                            value={
+                              m.rfqLineIndex !== null && m.rfqLineIndex !== undefined
+                                ? String(m.rfqLineIndex)
+                                : ""
+                            }
+                            onChange={(e) =>
+                              updateForm((p) => {
+                                const next = [...p.materials];
+                                const val = e.target.value;
+                                next[idx] = {
+                                  ...next[idx]!,
+                                  rfqLineIndex: val === "" ? null : Number(val),
+                                };
+                                return { ...p, materials: next };
+                              })
+                            }
+                          >
+                            <option value="">Unlinked / General Order Material</option>
+                            {form.lineItems.map((li, lIdx) => {
+                              const prod = products.find((pr) => pr.id === li.productId);
+                              return (
+                                <option key={lIdx} value={String(lIdx)}>
+                                  Line {lIdx + 1}: {prod ? `${prod.sku} — ${prod.name}` : "Product"}
+                                </option>
+                              );
+                            })}
+                          </Select>
+                        </div>
+                        <div className="space-y-1">
+                          <Label>Replaces Cost Component Category</Label>
+                          <Select
+                            value={m.coversCostComponentCategory ?? "RAW_MATERIAL"}
+                            onChange={(e) =>
+                              updateForm((p) => {
+                                const next = [...p.materials];
+                                next[idx] = {
+                                  ...next[idx]!,
+                                  coversCostComponentCategory:
+                                    e.target.value === "NONE" ? null : e.target.value,
+                                };
+                                return { ...p, materials: next };
+                              })
+                            }
+                          >
+                            <option value="RAW_MATERIAL">Raw Material Outflow (Avoid Double-Count)</option>
+                            <option value="NONE">Incremental / Additional Material Cost</option>
+                          </Select>
+                        </div>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1445,6 +1700,28 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                 </Select>
               </div>
             </div>
+
+            {form.freight.responsibility !== "BUYER_PAID" &&
+              !form.freight.expenses.some((e) => e.responsibleParty === "EXPORTER") && (
+                <label className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.freight.confirmedZeroExporterFreight)}
+                    onChange={(e) =>
+                      updateForm((p) => ({
+                        ...p,
+                        freight: {
+                          ...p.freight,
+                          confirmedZeroExporterFreight: e.target.checked,
+                        },
+                      }))
+                    }
+                  />
+                  <span>
+                    Explicitly confirm ₹0 / zero exporter-borne freight expenses (otherwise an unpriced {form.freight.responsibility} freight line returns NEED INPUT).
+                  </span>
+                </label>
+              )}
 
             <div className="border-t border-slate-100 pt-4">
               <div className="flex items-center justify-between mb-3">
@@ -1655,12 +1932,21 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                   type="number"
                   min="0"
                   value={form.paymentTerms.creditDays}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const days = e.target.value;
                     updateForm((p) => ({
                       ...p,
-                      paymentTerms: { ...p.paymentTerms, creditDays: e.target.value },
-                    }))
-                  }
+                      paymentTerms: {
+                        ...p.paymentTerms,
+                        creditDays: days,
+                        milestones: p.paymentTerms.milestones.map((ms) =>
+                          ms.triggerEvent === "ORDER_CONFIRMATION" && ms.sequence === 1
+                            ? ms
+                            : { ...ms, daysAfterTrigger: days }
+                        ),
+                      },
+                    }));
+                  }}
                 />
               </div>
               <div className="space-y-1.5">
@@ -1702,6 +1988,28 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                 />
               </div>
             </div>
+
+            {form.freight.responsibility !== "BUYER_PAID" &&
+              !form.freight.expenses.some((e) => e.responsibleParty === "EXPORTER") && (
+                <label className="flex items-center gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.freight.confirmedZeroExporterFreight)}
+                    onChange={(e) =>
+                      updateForm((p) => ({
+                        ...p,
+                        freight: {
+                          ...p.freight,
+                          confirmedZeroExporterFreight: e.target.checked,
+                        },
+                      }))
+                    }
+                  />
+                  <span>
+                    Explicitly confirm ₹0 / zero exporter-borne freight expenses (otherwise an unpriced {form.freight.responsibility} freight line returns NEED INPUT).
+                  </span>
+                </label>
+              )}
 
             <div className="border-t border-slate-100 pt-4">
               <div className="flex items-center justify-between mb-3">
@@ -1778,24 +2086,53 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                       />
                     </div>
                     <div className="sm:col-span-2 space-y-1">
-                      <Label>% Share</Label>
-                      <Input
-                        type="number"
-                        min="0"
-                        max="100"
-                        step="0.5"
-                        value={m.percentage}
-                        onChange={(e) =>
-                          updateForm((p) => {
-                            const next = [...p.paymentTerms.milestones];
-                            next[idx] = { ...next[idx]!, percentage: e.target.value };
-                            return {
-                              ...p,
-                              paymentTerms: { ...p.paymentTerms, milestones: next },
-                            };
-                          })
-                        }
-                      />
+                      <Label>
+                        {m.fixedAmount ? "Fixed Amt" : "% Share"}
+                      </Label>
+                      {m.fixedAmount ? (
+                        <Input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={m.fixedAmount}
+                          onChange={(e) =>
+                            updateForm((p) => {
+                              const next = [...p.paymentTerms.milestones];
+                              next[idx] = {
+                                ...next[idx]!,
+                                fixedAmount: e.target.value,
+                                percentage: "",
+                              };
+                              return {
+                                ...p,
+                                paymentTerms: { ...p.paymentTerms, milestones: next },
+                              };
+                            })
+                          }
+                        />
+                      ) : (
+                        <Input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.5"
+                          value={m.percentage}
+                          onChange={(e) =>
+                            updateForm((p) => {
+                              const next = [...p.paymentTerms.milestones];
+                              next[idx] = {
+                                ...next[idx]!,
+                                percentage: e.target.value,
+                                fixedAmount: "",
+                              };
+                              return {
+                                ...p,
+                                paymentTerms: { ...p.paymentTerms, milestones: next },
+                              };
+                            })
+                          }
+                        />
+                      )}
                     </div>
                     <div className="sm:col-span-3 space-y-1">
                       <Label>Trigger Event</Label>
@@ -1818,16 +2155,22 @@ export function RfqWizard({ initialData }: { initialData?: RfqWizardInitialData 
                         <option value="ORDER_CONFIRMATION">Order Confirmation</option>
                         <option value="MATERIAL_ARRIVAL">Material Arrival</option>
                         <option value="CARGO_READY">Cargo Ready</option>
-                        <option value="SHIPMENT_DATE">Shipment Date</option>
-                        <option value="BILL_OF_LADING">Bill of Lading</option>
+                        <option value="SHIPMENT_DATE">Shipment Date (Needs Date)</option>
+                        <option value="BILL_OF_LADING">Bill of Lading (Needs Date)</option>
                         <option value="FIXED_DATE">Fixed Explicit Date</option>
                       </Select>
                     </div>
                     <div className="sm:col-span-2 space-y-1">
                       <Label>
-                        {m.triggerEvent === "FIXED_DATE" ? "Expected Date" : "Days After"}
+                        {m.triggerEvent === "FIXED_DATE" ||
+                        m.triggerEvent === "SHIPMENT_DATE" ||
+                        m.triggerEvent === "BILL_OF_LADING"
+                          ? "Event / Receipt Date"
+                          : "Days After"}
                       </Label>
-                      {m.triggerEvent === "FIXED_DATE" ? (
+                      {m.triggerEvent === "FIXED_DATE" ||
+                      m.triggerEvent === "SHIPMENT_DATE" ||
+                      m.triggerEvent === "BILL_OF_LADING" ? (
                         <Input
                           type="date"
                           value={m.expectedDate}

@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/database/prisma";
 import type { CurrencyCode } from "@/lib/currency/decimal";
 import { toIsoDate, type WeekdayCode } from "@/lib/dates/calendar";
@@ -7,12 +7,42 @@ import { buildDeterministicExplanation } from "@/modules/ai/ai-service";
 import { recordAuditLog } from "@/modules/audit/audit-service";
 import { evaluateRfqPipeline } from "@/modules/decisions/decision-engine";
 import type {
+  CashFlowOutput,
   CompanyRulesInput,
   DecisionType,
   EvaluationPipelineInput,
+  FullEvaluationResult,
+  PricingEngineOutput,
+  ProductionScheduleOutput,
   RfqLineItemInput,
 } from "@/modules/decisions/types";
 import { generateAlternativeScenarios } from "@/modules/scenarios/scenario-engine";
+
+export interface CompanySnapshotData {
+  name: string;
+  registeredName: string;
+  city: string;
+  state: string;
+  country: string;
+  gstin: string | null;
+  iec: string | null;
+  email: string;
+  phone: string;
+  baseCurrency: string;
+}
+
+export interface RfqMetadataSnapshotData {
+  rfqNumber: string;
+  buyerName: string;
+  buyerCountry: string;
+  buyerReference: string | null;
+  rfqDate: string;
+  destinationPort: string | null;
+  orderCurrency: CurrencyCode;
+  requestedCargoReadyDate: string;
+  incoterm: string | null;
+  editRevision: number;
+}
 
 export async function loadEvaluationInputFromDb(args: {
   companyId: string;
@@ -20,6 +50,8 @@ export async function loadEvaluationInputFromDb(args: {
   referenceDateOverride?: string;
 }): Promise<{
   input: EvaluationPipelineInput;
+  companySnapshot: CompanySnapshotData;
+  rfqMetadataSnapshot: RfqMetadataSnapshotData;
   rfqRecord: {
     id: string;
     rfqNumber: string;
@@ -90,6 +122,8 @@ export async function loadEvaluationInputFromDb(args: {
     baseCurrency: company.baseCurrency as CurrencyCode,
     defaultTargetMargin: settings?.defaultTargetMargin.toString() ?? "0.2000",
     minAcceptableMargin: settings?.minAcceptableMargin.toString() ?? "0.1200",
+    marginTolerance: settings?.marginTolerance?.toString() ?? "0.0000",
+    maxOrderConcessionBase: settings?.maxOrderConcessionBase?.toString() ?? null,
     availableWorkingCapital: settings?.availableWorkingCapital.toString() ?? "1500000.00",
     committedWorkingCapital: settings?.committedWorkingCapital.toString() ?? "0.00",
     defaultEfficiencyPct: settings?.defaultEfficiencyPct.toString() ?? "85.00",
@@ -243,6 +277,7 @@ export async function loadEvaluationInputFromDb(args: {
     materials: rfq.materialRequirements.map((m) => ({
       id: m.id,
       rfqLineItemId: m.rfqLineItemId,
+      coversCostComponentCategory: m.coversCostComponentCategory ?? null,
       materialName: m.materialName,
       requiredQuantity: m.requiredQuantity.toString(),
       availableQuantity: m.availableQuantity.toString(),
@@ -264,6 +299,7 @@ export async function loadEvaluationInputFromDb(args: {
           incotermReference: rfq.freightDetails.incotermReference,
           namedLocation: rfq.freightDetails.namedLocation,
           insuranceResponsibility: rfq.freightDetails.insuranceResponsibility,
+          confirmedZeroExporterFreight: rfq.freightDetails.confirmedZeroExporterFreight,
           expenses: rfq.freightDetails.expenses.map((e) => ({
             id: e.id,
             expenseType: e.expenseType,
@@ -306,6 +342,30 @@ export async function loadEvaluationInputFromDb(args: {
 
   return {
     input,
+    companySnapshot: {
+      name: company.name,
+      registeredName: company.registeredName,
+      city: company.city,
+      state: company.state,
+      country: company.country,
+      gstin: company.gstin,
+      iec: company.iec,
+      email: company.email,
+      phone: company.phone,
+      baseCurrency: company.baseCurrency,
+    },
+    rfqMetadataSnapshot: {
+      rfqNumber: rfq.rfqNumber,
+      buyerName: rfq.buyerName,
+      buyerCountry: rfq.buyerCountry,
+      buyerReference: rfq.buyerReference,
+      rfqDate: toIsoDate(rfq.rfqDate),
+      destinationPort: rfq.destinationPort,
+      orderCurrency: rfq.orderCurrency as CurrencyCode,
+      requestedCargoReadyDate: toIsoDate(rfq.requestedCargoReadyDate),
+      incoterm: rfq.incoterm,
+      editRevision: rfq.editRevision,
+    },
     rfqRecord: {
       id: rfq.id,
       rfqNumber: rfq.rfqNumber,
@@ -314,6 +374,64 @@ export async function loadEvaluationInputFromDb(args: {
       currentVersion: rfq.currentVersion,
       status: rfq.status,
     },
+  };
+}
+
+async function findExistingIdempotentEvaluation(
+  companyId: string,
+  rfqId: string,
+  idempotencyKey: string
+) {
+  const existing = await prisma.evaluation.findFirst({
+    where: { companyId, rfqId, idempotencyKey },
+    include: {
+      snapshot: true,
+      reasons: true,
+      scenarios: { orderBy: { createdAt: "asc" } },
+    },
+  });
+  if (!existing || !existing.snapshot) return null;
+
+  const calcSnap = existing.snapshot.calculationsSnapshotJson as unknown as {
+    pricing: PricingEngineOutput;
+    keyAssumptions: string[];
+  };
+  const reconstructedResult: FullEvaluationResult = {
+    primaryDecision: existing.primaryDecision,
+    dataCompletenessStatus: existing.dataCompletenessStatus,
+    commercialStatus: existing.commercialStatus,
+    productionStatus: existing.productionStatus,
+    materialStatus: existing.materialStatus,
+    deadlineStatus: existing.deadlineStatus,
+    workingCapitalStatus: existing.workingCapitalStatus,
+    paymentTermsStatus: existing.paymentTermsStatus,
+    mainBottleneck: existing.mainBottleneck,
+    bottleneckCategory: existing.bottleneckCategory,
+    executiveRecommendation: existing.executiveRecommendation,
+    keyAssumptions: calcSnap.keyAssumptions,
+    reasons: existing.reasons.map((r) => ({
+      domain: r.domain as never,
+      severity: r.severity,
+      reasonCode: r.reasonCode,
+      title: r.title,
+      explanation: r.explanation,
+      actualValue: r.actualValue ?? undefined,
+      thresholdValue: r.thresholdValue ?? undefined,
+      correctiveAction: r.correctiveAction ?? undefined,
+    })),
+    pricing: calcSnap.pricing,
+    schedule: existing.snapshot.timelineSnapshotJson as unknown as ProductionScheduleOutput,
+    cashFlow: existing.snapshot.cashFlowSnapshotJson as unknown as CashFlowOutput,
+    appliedRatesSnapshot: existing.snapshot.exchangeRatesSnapshotJson as never,
+    appliedRulesSnapshot: existing.snapshot.rulesSnapshotJson as never,
+  };
+
+  return {
+    evaluationId: existing.id,
+    versionNumber: existing.versionNumber,
+    result: reconstructedResult,
+    scenarios: existing.scenarios,
+    deduplicated: true,
   };
 }
 
@@ -327,12 +445,28 @@ export async function executeAndPersistEvaluation(args: {
   rfqId: string;
   expectedEditRevision?: number;
   referenceDateOverride?: string;
+  idempotencyKey?: string;
 }) {
-  const { input, rfqRecord } = await loadEvaluationInputFromDb({
-    companyId: args.companyId,
-    rfqId: args.rfqId,
-    referenceDateOverride: args.referenceDateOverride,
-  });
+  const cleanIdempotencyKey =
+    args.idempotencyKey && args.idempotencyKey.trim().length > 0
+      ? args.idempotencyKey.trim().slice(0, 128)
+      : undefined;
+
+  if (cleanIdempotencyKey) {
+    const existing = await findExistingIdempotentEvaluation(
+      args.companyId,
+      args.rfqId,
+      cleanIdempotencyKey
+    );
+    if (existing) return existing;
+  }
+
+  const { input, companySnapshot, rfqMetadataSnapshot, rfqRecord } =
+    await loadEvaluationInputFromDb({
+      companyId: args.companyId,
+      rfqId: args.rfqId,
+      referenceDateOverride: args.referenceDateOverride,
+    });
 
   if (
     args.expectedEditRevision !== undefined &&
@@ -351,26 +485,77 @@ export async function executeAndPersistEvaluation(args: {
     result,
   });
 
-  const saved = await prisma.$transaction(async (tx) => {
-    const existingCount = await tx.evaluation.count({
-      where: { rfqId: rfqRecord.id },
-    });
-    const nextVersion = existingCount + 1;
+  const scenariosSnapshotPayload = scenarios.map((sc) => ({
+    name: sc.name,
+    scenarioType: sc.scenarioType,
+    isRecommended: sc.isRecommended,
+    isFeasible: sc.isFeasible,
+    primaryDecision: sc.result.primaryDecision,
+    totalOrderValueBase: sc.result.pricing.offeredOrderValueBase,
+    totalProfitBase: sc.result.pricing.estimatedProfitBase,
+    actualMarginPct: sc.result.pricing.actualMarginPct,
+    feasibleCargoReadyDate: sc.result.schedule.feasibleCargoReadyDate,
+    advancePct: sc.result.cashFlow.advancePct,
+    peakCashRequirementBase: sc.result.cashFlow.peakCashRequirementBase,
+    fundingGapBase: sc.result.cashFlow.fundingGapBase,
+    mainBottleneck: sc.result.mainBottleneck,
+    parameters: sc.parameters,
+  }));
 
-    // Mark previous versions non-latest
-    if (existingCount > 0) {
-      await tx.evaluation.updateMany({
-        where: { rfqId: rfqRecord.id, isLatest: true },
-        data: { isLatest: false },
+  try {
+    const saved = await prisma.$transaction(async (tx) => {
+      if (cleanIdempotencyKey) {
+        const insideExisting = await tx.evaluation.findFirst({
+          where: {
+            companyId: args.companyId,
+            rfqId: rfqRecord.id,
+            idempotencyKey: cleanIdempotencyKey,
+          },
+        });
+        if (insideExisting) {
+          return { deduplicated: insideExisting };
+        }
+      }
+
+      // Enforce transactional revision lock against concurrent edits
+      const currentRfq = await tx.rFQ.findFirst({
+        where: { id: rfqRecord.id, companyId: args.companyId },
+        select: { editRevision: true },
       });
-    }
+      if (!currentRfq) {
+        throw new NotFoundError("RFQ not found for this company.");
+      }
+      if (
+        args.expectedEditRevision !== undefined &&
+        args.expectedEditRevision !== currentRfq.editRevision
+      ) {
+        throw new ConflictError(
+          "This RFQ was modified in another session. Refresh before evaluating."
+        );
+      }
 
-    const evaluation = await tx.evaluation.create({
-      data: {
-        companyId: args.companyId,
-        rfqId: rfqRecord.id,
-        versionNumber: nextVersion,
-        isLatest: true,
+      const latestVersionRow = await tx.evaluation.findFirst({
+        where: { rfqId: rfqRecord.id },
+        orderBy: { versionNumber: "desc" },
+        select: { versionNumber: true },
+      });
+      const nextVersion = (latestVersionRow?.versionNumber ?? 0) + 1;
+
+      // Mark previous versions non-latest inside transaction
+      if (nextVersion > 1) {
+        await tx.evaluation.updateMany({
+          where: { rfqId: rfqRecord.id, isLatest: true },
+          data: { isLatest: false },
+        });
+      }
+
+      const evaluation = await tx.evaluation.create({
+        data: {
+          companyId: args.companyId,
+          rfqId: rfqRecord.id,
+          versionNumber: nextVersion,
+          idempotencyKey: cleanIdempotencyKey ?? null,
+          isLatest: true,
         primaryDecision: result.primaryDecision,
         dataCompletenessStatus: result.dataCompletenessStatus,
         commercialStatus: result.commercialStatus,
@@ -405,24 +590,27 @@ export async function executeAndPersistEvaluation(args: {
       },
     });
 
-    await tx.evaluationSnapshot.create({
-      data: {
-        evaluationId: evaluation.id,
-        inputSnapshotJson: input as unknown as Prisma.InputJsonValue,
-        rulesSnapshotJson:
-          result.appliedRulesSnapshot as unknown as Prisma.InputJsonValue,
-        exchangeRatesSnapshotJson:
-          result.appliedRatesSnapshot as unknown as Prisma.InputJsonValue,
-        costRecordsSnapshotJson:
-          result.pricing.costResolutions as unknown as Prisma.InputJsonValue,
-        calculationsSnapshotJson: {
-          pricing: result.pricing,
-          keyAssumptions: result.keyAssumptions,
-        } as unknown as Prisma.InputJsonValue,
-        timelineSnapshotJson: result.schedule as unknown as Prisma.InputJsonValue,
-        cashFlowSnapshotJson: result.cashFlow as unknown as Prisma.InputJsonValue,
-      },
-    });
+      await tx.evaluationSnapshot.create({
+        data: {
+          evaluationId: evaluation.id,
+          companySnapshotJson: companySnapshot as unknown as Prisma.InputJsonValue,
+          rfqMetadataSnapshotJson: rfqMetadataSnapshot as unknown as Prisma.InputJsonValue,
+          inputSnapshotJson: input as unknown as Prisma.InputJsonValue,
+          rulesSnapshotJson:
+            result.appliedRulesSnapshot as unknown as Prisma.InputJsonValue,
+          exchangeRatesSnapshotJson:
+            result.appliedRatesSnapshot as unknown as Prisma.InputJsonValue,
+          costRecordsSnapshotJson:
+            result.pricing.costResolutions as unknown as Prisma.InputJsonValue,
+          calculationsSnapshotJson: {
+            pricing: result.pricing,
+            keyAssumptions: result.keyAssumptions,
+          } as unknown as Prisma.InputJsonValue,
+          timelineSnapshotJson: result.schedule as unknown as Prisma.InputJsonValue,
+          cashFlowSnapshotJson: result.cashFlow as unknown as Prisma.InputJsonValue,
+          scenariosSnapshotJson: scenariosSnapshotPayload as unknown as Prisma.InputJsonValue,
+        },
+      });
 
     if (result.reasons.length > 0) {
       await tx.decisionReason.createMany({
@@ -511,13 +699,39 @@ export async function executeAndPersistEvaluation(args: {
       tx,
     });
 
-    return evaluation;
-  });
+      return { created: evaluation };
+    });
 
-  return {
-    evaluationId: saved.id,
-    versionNumber: saved.versionNumber,
-    result,
-    scenarios,
-  };
+    if ("deduplicated" in saved && saved.deduplicated) {
+      const winner = await findExistingIdempotentEvaluation(
+        args.companyId,
+        args.rfqId,
+        cleanIdempotencyKey!
+      );
+      if (winner) return winner;
+    }
+
+    const evaluation = saved.created!;
+    return {
+      evaluationId: evaluation.id,
+      versionNumber: evaluation.versionNumber,
+      result,
+      scenarios,
+      deduplicated: false,
+    };
+  } catch (err) {
+    if (
+      cleanIdempotencyKey &&
+      err instanceof Prisma.PrismaClientKnownRequestError &&
+      err.code === "P2002"
+    ) {
+      const winner = await findExistingIdempotentEvaluation(
+        args.companyId,
+        args.rfqId,
+        cleanIdempotencyKey
+      );
+      if (winner) return winner;
+    }
+    throw err;
+  }
 }

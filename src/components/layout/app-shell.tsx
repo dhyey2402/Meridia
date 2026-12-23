@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -67,9 +67,13 @@ function getBreadcrumbs(pathname: string): Array<{ label: string; href: string }
     settings: "Company Settings",
     profile: "Profile",
   };
+  const hrefOverride: Record<string, string> = {
+    evaluate: "/rfqs",
+    evaluations: "/reports",
+  };
   return parts.map((p, idx) => ({
     label: labelMap[p] ?? p,
-    href: "/" + parts.slice(0, idx + 1).join("/"),
+    href: hrefOverride[p] ?? "/" + parts.slice(0, idx + 1).join("/"),
   }));
 }
 
@@ -90,6 +94,20 @@ export function AppShell({
   >([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const searchContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        searchContainerRef.current &&
+        !searchContainerRef.current.contains(e.target as Node)
+      ) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside);
+    return () => document.removeEventListener("mousedown", handleOutside);
+  }, []);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -266,14 +284,16 @@ export function AppShell({
           </div>
 
           {/* Global Search */}
-          <div className="relative flex-1 max-w-md">
+          <div ref={searchContainerRef} className="relative flex-1 max-w-md">
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
               <input
                 type="search"
                 value={searchQuery}
                 onFocus={() => setSearchOpen(true)}
-                onBlur={() => setTimeout(() => setSearchOpen(false), 180)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setSearchOpen(false);
+                }}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
                   setSearchOpen(true);
@@ -295,7 +315,12 @@ export function AppShell({
                       <Link
                         key={`${res.type}-${res.id}`}
                         href={res.href}
-                        className="flex items-center justify-between px-3 py-2 hover:bg-slate-50"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setSearchOpen(false);
+                          setSearchQuery("");
+                        }}
+                        className="flex items-center justify-between px-3 py-2 hover:bg-slate-50 cursor-pointer"
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-medium text-slate-900 truncate">
